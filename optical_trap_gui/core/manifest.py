@@ -80,6 +80,19 @@ def scan_raw_root(raw_root: str | Path, patterns: tuple[str, ...] = DEFAULT_PATT
     return df.sort_values("rel_path").reset_index(drop=True)
 
 
+def manifest_for_files(raw_root: str | Path, rel_paths) -> pd.DataFrame:
+    """Build manifest rows for specific relative paths under ``raw_root``. A missing file raises ``RawFileMissing``."""
+    root = Path(raw_root)
+    rows = []
+    for rel in sorted({safe_rel_path(r) for r in rel_paths}):
+        full = root / rel
+        if not full.is_file():
+            raise RawFileMissing(f"Raw file {rel!r} is missing under the raw root {str(root)!r}.")
+        rows.append({"rel_path": rel, "size_bytes": full.stat().st_size, "sha256": sha256_file(full),
+                     "original_abs_path": str(full.resolve())})
+    return pd.DataFrame(rows, columns=MANIFEST_COLUMNS).reset_index(drop=True)
+
+
 def read_manifest(path: str | Path) -> pd.DataFrame:
     df = pd.read_csv(path, dtype={"rel_path": str, "sha256": str, "original_abs_path": str}, keep_default_na=False)
     return df[MANIFEST_COLUMNS]

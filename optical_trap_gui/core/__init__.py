@@ -11,6 +11,7 @@ from .store import (
     Session,
 )
 from .manifest import RawFileError, RawFileMismatch, RawFileMissing
+from .staging import STATUSES, StagedFileChanged, StagingError, StagingImport, list_imports
 
 __all__ = [
     "ALLOWED_EDIT_ACTIONS",
@@ -26,6 +27,11 @@ __all__ = [
     "RawFileMissing",
     "RunKey",
     "SCHEMA_VERSION",
+    "STATUSES",
+    "StagedFileChanged",
+    "StagingError",
+    "StagingImport",
     "Session",
+    "list_imports",
     "resolve_db_root",
 ]

@@ -27,7 +27,7 @@ import shutil
 import sqlite3
 import stat
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 import pandas as pd
 import pyarrow as pa
@@ -41,6 +41,12 @@ SCHEMA_META_KEY = b"otc_schema_version"
 _LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _TABLE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./-]*$")
 _VERSION_RE = re.compile(r"^v(\d{3,})$")
+
+INVENTORY_DTYPES = {
+    "session": "object", "kind": "object", "bead": "object", "tether": "object", "run": "object",
+    "run_type": "object", "commanded_rate": "float64", "dat_rel": "object", "voltage_rel": "object",
+    "params_rel": "object", "mode_code": "Int64", "flags": "object", "import_id": "object", "committed": "object",
+}
 
 ALLOWED_EDIT_ACTIONS = (
     "exclude_run",
@@ -214,9 +220,17 @@ class Database:
             raise FileNotFoundError(f"No database found at {str(path)!r} (database.json is missing).")
         db = cls(path, local_overrides_path=local_overrides_path)
         db._migrate_if_needed()
-        if not db.catalog_path.exists():
+        if not db.catalog_path.exists() or not db._catalog_is_current():
             db.rebuild_catalog()
         return db
+
+    def _catalog_is_current(self) -> bool:
+        """False if the catalog is unreadable or was built with an older table layout (it is then rebuilt)."""
+        try:
+            rows = self.catalog_query("SELECT value FROM meta WHERE key = 'catalog_layout'")
+        except sqlite3.Error:
+            return False
+        return bool(rows) and rows[0]["value"] == self.CATALOG_LAYOUT
 
     # ------------------------------------------------------------------ basic properties
     @property
@@ -264,14 +278,19 @@ class Database:
         return Session(self, label)
 
     def add_session(self, label: str, raw_root: str | Path, *, date: str = "", notes: str = "",
-                    patterns: tuple[str, ...] = mf.DEFAULT_PATTERNS) -> "Session":
-        """Register a session that references the raw files under ``raw_root``. The files are read, never copied or changed."""
+                    patterns: tuple[str, ...] = mf.DEFAULT_PATTERNS,
+                    files: "Sequence[str] | None" = None) -> "Session":
+        """Register a session that references raw files under ``raw_root``. The files are read, never copied or changed.
+
+        By default every file matching ``patterns`` is put in the manifest. With ``files`` (relative paths under
+        ``raw_root``), only those files are, which is how an approved subset is committed.
+        """
         _check_label(label)
         sdir = self.sessions_dir / label
         if sdir.exists():
             raise FileExistsError(f"Session {label!r} already exists. Session folders are never overwritten.")
         raw_root = Path(raw_root)
-        manifest = mf.scan_raw_root(raw_root, patterns)
+        manifest = mf.scan_raw_root(raw_root, patterns) if files is None else mf.manifest_for_files(raw_root, files)
         sdir.mkdir(parents=True)
         for sub in ("calibration", "processing", "edits"):
             (sdir / sub).mkdir()
@@ -313,7 +332,15 @@ class Database:
         bead TEXT, tether TEXT, run TEXT, cycle INTEGER, event_id INTEGER, action TEXT,
         reason TEXT, timestamp TEXT, processing_version TEXT, reverses_edit_id INTEGER,
         PRIMARY KEY (session, edit_id));
+    CREATE TABLE inventory (
+        session TEXT NOT NULL REFERENCES sessions(session), kind TEXT NOT NULL, bead TEXT NOT NULL,
+        tether TEXT NOT NULL, run TEXT NOT NULL, run_type TEXT, commanded_rate REAL, dat_rel TEXT,
+        flags TEXT, import_id TEXT, PRIMARY KEY (session, kind, bead, tether, run));
+    CREATE TABLE calibrations (
+        session TEXT NOT NULL REFERENCES sessions(session), bead TEXT NOT NULL, cal_flag TEXT,
+        PRIMARY KEY (session, bead));
     """
+    CATALOG_LAYOUT = "2"
 
     def rebuild_catalog(self) -> None:
         """Delete and rebuild ``catalog.sqlite`` from the session folders. Nothing else is touched."""
@@ -323,6 +350,7 @@ class Database:
         try:
             con.executescript(self._DDL)
             con.execute("INSERT INTO meta VALUES ('schema_version', ?)", (str(self.schema_version),))
+            con.execute("INSERT INTO meta VALUES ('catalog_layout', ?)", (self.CATALOG_LAYOUT,))
             con.commit()
         finally:
             con.close()
@@ -342,7 +370,7 @@ class Database:
         edits = s.edits()
         con = self._connect()
         try:
-            for t in ("edits", "processing_versions", "raw_files", "sessions"):
+            for t in ("calibrations", "inventory", "edits", "processing_versions", "raw_files", "sessions"):
                 con.execute(f"DELETE FROM {t} WHERE session = ?", (label,))
             con.execute(
                 "INSERT INTO sessions VALUES (?,?,?,?,?,?,?)",
@@ -366,6 +394,18 @@ class Database:
                 [(label, int(r.edit_id), r.bead, r.tether, r.run, _n(r.cycle), _n(r.event_id), r.action, r.reason,
                   r.timestamp, r.processing_version, _n(r.reverses_edit_id)) for r in edits.itertuples()],
             )
+            inv = s.read_inventory()
+            con.executemany(
+                "INSERT INTO inventory VALUES (?,?,?,?,?,?,?,?,?,?)",
+                [(label, r.kind, r.bead, r.tether, r.run, r.run_type,
+                  None if pd.isna(r.commanded_rate) else float(r.commanded_rate), r.dat_rel, r.flags, r.import_id)
+                 for r in inv.itertuples()],
+            )
+            cal = s.read_calibration()
+            con.executemany(
+                "INSERT INTO calibrations VALUES (?,?,?)",
+                [(label, r.bead, "" if pd.isna(r.cal_flag) else str(r.cal_flag)) for r in cal.itertuples()],
+            )
             con.commit()
         finally:
             con.close()
@@ -375,8 +415,10 @@ class Database:
         con = self._connect()
         try:
             h = hashlib.sha256()
-            for t in ("sessions", "raw_files", "processing_versions", "edits"):
-                rows = [tuple(r) for r in con.execute(f"SELECT * FROM {t} ORDER BY 1, 2")]
+            for t in ("sessions", "raw_files", "processing_versions", "edits", "inventory", "calibrations"):
+                ncols = len(con.execute(f"SELECT * FROM {t} LIMIT 0").description)
+                order = ", ".join(str(i) for i in range(1, ncols + 1))
+                rows = [tuple(r) for r in con.execute(f"SELECT * FROM {t} ORDER BY {order}")]
                 h.update(json.dumps([t, rows], default=str).encode())
             return h.hexdigest()
         finally:
@@ -422,6 +464,91 @@ class Session:
     @property
     def manifest(self) -> pd.DataFrame:
         return mf.read_manifest(self.dir / "raw_manifest.csv")
+
+    def add_raw_files(self, rel_paths: Sequence[str]) -> int:
+        """Add more referenced raw files to the manifest (append-only). Returns how many rows were added.
+
+        A file already in the manifest with the same checksum is left alone. One that differs from its recorded
+        checksum is refused, because the manifest never rewrites what it recorded.
+        """
+        current = self.manifest
+        new = mf.manifest_for_files(self.raw_root, rel_paths)
+        have = current.set_index("rel_path")["sha256"].to_dict()
+        rows = []
+        for r in new.itertuples():
+            if r.rel_path in have:
+                if have[r.rel_path] != r.sha256:
+                    raise mf.RawFileMismatch(
+                        f"{r.rel_path!r} is already in the manifest with a different checksum. "
+                        "The manifest is not rewritten."
+                    )
+                continue
+            rows.append(r._asdict())
+        if rows:
+            add = pd.DataFrame(rows).drop(columns=["Index"], errors="ignore")[mf.MANIFEST_COLUMNS]
+            mf.write_manifest(pd.concat([current, add], ignore_index=True).sort_values("rel_path").reset_index(drop=True),
+                              self.dir / "raw_manifest.csv")
+            self.db.refresh_catalog(self.label)
+        return len(rows)
+
+    # ------------------------------------------------------------------ inventory and calibration records
+    @property
+    def inventory_path(self) -> Path:
+        return self.dir / "inventory.parquet"
+
+    @property
+    def calibration_path(self) -> Path:
+        return self.dir / "calibration" / "calibration.parquet"
+
+    def read_inventory(self) -> pd.DataFrame:
+        """Committed runs and calibration files, one row per (session, kind, bead, tether, run)."""
+        if not self.inventory_path.is_file():
+            return pd.DataFrame({c: pd.Series(dtype=d) for c, d in INVENTORY_DTYPES.items()})
+        return read_parquet(self.inventory_path)
+
+    def read_calibration(self) -> pd.DataFrame:
+        """Calibration records keyed by (session, bead)."""
+        if not self.calibration_path.is_file():
+            return pd.DataFrame({"session": pd.Series(dtype="object"), "bead": pd.Series(dtype="object"),
+                                 "cal_flag": pd.Series(dtype="object")})
+        return read_parquet(self.calibration_path)
+
+    def _append_keyed(self, path: Path, df: pd.DataFrame, keys: list[str], what: str) -> int:
+        df = df.copy()
+        if "session" in df.columns and not (df["session"] == self.label).all():
+            raise ValueError(f"{what} rows for a session other than {self.label!r} are refused.")
+        if "session" not in df.columns:
+            df.insert(0, "session", self.label)
+        if df.duplicated(keys).any():
+            raise ValueError(f"Duplicate {what} keys {keys} in the rows to add.")
+        if path.is_file():
+            cur = read_parquet(path)
+            clash = cur.merge(df[keys], on=keys, how="inner")
+            if len(clash):
+                raise ValueError(f"{what} already recorded for {clash[keys].iloc[0].to_dict()}; records are not overwritten.")
+            df = pd.concat([cur, df], ignore_index=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_parquet(df, path)
+        self.db.refresh_catalog(self.label)
+        return len(df)
+
+    def append_inventory(self, rows: pd.DataFrame) -> None:
+        rows = rows.copy()
+        for c, d in INVENTORY_DTYPES.items():
+            if c not in rows.columns and c != "session":
+                rows[c] = pd.Series([None] * len(rows), dtype=d)
+        for c in ("bead", "tether", "run", "kind"):
+            rows[c] = rows[c].fillna("").astype(str)
+        rows = rows[[c for c in INVENTORY_DTYPES if c in rows.columns]]
+        self._append_keyed(self.inventory_path, rows, ["kind", "bead", "tether", "run"], "inventory")
+
+    def append_calibration(self, rows: pd.DataFrame) -> None:
+        if "bead" not in rows.columns:
+            raise ValueError("Calibration records need a 'bead' column.")
+        rows = rows.copy()
+        if "cal_flag" not in rows.columns:
+            rows["cal_flag"] = ""
+        self._append_keyed(self.calibration_path, rows, ["bead"], "calibration")
 
     def verify_raw(self, *, verify_hash: bool = True) -> pd.DataFrame:
         """Return the manifest with a ``status`` column: ok, missing, size_mismatch or hash_mismatch."""

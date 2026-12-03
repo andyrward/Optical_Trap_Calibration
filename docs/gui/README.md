@@ -81,3 +81,77 @@ s.add_edit("exclude_cycle", "bead stuck to surface", bead="Bead_2", tether="teth
 ## CI workflow
 
 The test workflow is `.github/workflows/tests.yml`. It runs `pip install -e ".[test,web]"` and `python -m pytest -q` on every pull request and on pushes to `main`, and leaves the existing build-executables workflow alone.
+
+## Staged import (PR 2)
+
+Importing is manual and selective. Scanning a folder never writes to the master store. It writes a staging import under
+`<db_root>/staging/<import_id>/staging.json` that lists every run and calibration file as `pending`. You then look at
+each item, process it, and approve, reject or skip it. Only approved items are committed, and they are committed by
+reference: the store keeps relative paths plus a SHA-256 manifest and never copies the raw files.
+
+| Status | Meaning |
+| --- | --- |
+| `pending` | Found by the scan and not looked at yet. |
+| `viewed` | Previewed. An item has to be viewed before it can be approved. |
+| `processed` | The proposed data was prepared (for a legacy conversion, the old tables were read into staging). |
+| `approved` | Will go into the next commit. Uncertain run types must be labelled by hand first. |
+| `rejected` / `skipped` | Left out, with a required reason. They stay in the list and can be reviewed and approved later. |
+
+Every status change is logged with a time. A commit after the first one adds files to the session manifest (append-only)
+and writes a new processing version that carries forward the tables of the previous active version. Earlier versions are
+not touched. A raw file that changed after the scan is refused at approve and at commit.
+
+### Command line
+
+```
+python -m optical_trap_gui.cli --db <db_root> scan --raw-dir <folder> --session 2026-12-02 [--create-db]
+python -m optical_trap_gui.cli list <import_id> [--status pending]
+python -m optical_trap_gui.cli preview <import_id> <item> [<item> ...]
+python -m optical_trap_gui.cli process <import_id> <item> ...
+python -m optical_trap_gui.cli label-type <import_id> <item> dynamic --commanded-rate 100
+python -m optical_trap_gui.cli approve <import_id> <item> ...
+python -m optical_trap_gui.cli reject|skip <import_id> <item> ... --reason "why"
+python -m optical_trap_gui.cli commit <import_id> [<item> ...]
+```
+
+Items are named `<bead>/<file stem>`, for example `Bead_2/tether1_ppt_100`. `--db` can be left out when `OTC_DB_ROOT`
+or the config file is set. The same functions are available in Python as `optical_trap_gui.core.StagingImport`, which
+the later screens (PR 7 and PR 8) will call.
+
+### What a scan finds
+
+- A run or calibration is a `<name>.dat` file. Its `_Voltage.dat` (per-sample power) and `_params.dat` are found by name
+  in the same folder. `.txt` files are listed as notes.
+- The bead comes from a `Bead_<N>` folder name, or from a `Bead<N>_...` file name. The tether comes from a `tether<N>`
+  file-name prefix. The run name is the file stem, as in the existing analysis tables.
+- The run type comes from the params file and is cross-checked with the file name:
+
+| Params | Suggested type |
+| --- | --- |
+| a single `0` | `calibration` |
+| first line all `1` | `step_voltage` (the `_target` and `_NT` runs) |
+| first line all `3`, measurement step (row 3) holds 0.5 s or less | `dynamic`, with the commanded rate from row 3, column 3 |
+| first line all `3`, measurement step holds 1 s or more | `constant` |
+
+  Anything else, a missing or unreadable params file, a hold between 0.5 s and 1 s, or a file name that contradicts the
+  params is marked uncertain and has to be labelled with `label-type` before it can be approved.
+
+### Legacy conversion
+
+`scan --legacy-root <folder>` stages the outputs of the earlier script-based analysis (`fe_data/*_fe.csv.gz`,
+`*_meta.json`, `results/_all_cycles_raw.csv` or `rupture_table_9NT.csv`, and `calibration/calibration_track1_per_bead*.csv`)
+next to the raw runs. The tables are read, not recomputed. They go through the same approval and are written as a
+processing version whose `processing.json` records `recomputed: false` and the SHA-256 of every source file. The
+calibration `cal_flag` is kept as the old analysis wrote it (for 11/19 that is Bead 2 only). Use `--legacy-session-value`
+when the old tables' `session` column differs from the session label. A run the old analysis has no output for is
+imported as a raw reference only.
+
+To check the real 9NT folders locally, set `OTC_LEGACY_9NT_ROOT` to the folder holding the two session folders and run
+`pytest tests/gui/test_real_folder.py`. The test is skipped otherwise and no real data is in the repository.
+
+### New store pieces
+
+`Session.add_raw_files`, `Session.read_inventory` / `append_inventory` (committed runs and calibration files) and
+`Session.read_calibration` / `append_calibration` (calibration records keyed by session and bead). Existing records are
+never overwritten. The catalog gained `inventory` and `calibrations` tables. A catalog built by PR 1 is rebuilt
+automatically the first time the database is opened.
