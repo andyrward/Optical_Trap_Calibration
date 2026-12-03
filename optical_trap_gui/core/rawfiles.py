@@ -92,7 +92,7 @@ def read_params(path: str | Path) -> Params:
 
 
 def dat_summary(path: str | Path) -> dict[str, Any]:
-    """Cheap summary of a ``.dat`` trace: rows, columns, first and last time and the implied sample rate. Reads the ends only."""
+    """Summary of a ``.dat`` trace: rows, columns, first and last time and the implied sample rate. Scans the full file to count rows and reads the first and tail rows."""
     path = Path(path)
     n, last = 0, b"\n"
     with open(path, "rb") as fh:

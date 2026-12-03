@@ -140,3 +140,13 @@ def test_cal_flag_column_is_used_when_the_old_table_has_one(tmp_path):
         legacy / "calibration" / "calibration_track1_per_bead.csv", index=False)
     row = LegacySource(legacy, "2026-11-19").cal_payload("Bead_2", "2026-11-19")
     assert row["cal_flag"].iloc[0] == "from_csv"
+
+
+def test_cal_payload_records_cycles_table_source(tmp_path):
+    legacy = make_legacy(tmp_path / "lg7")
+    src = LegacySource(legacy, "2026-11-19")
+    src.cal_payload("Bead_2", "2026-11-19")
+    cycles = src.cycles_path()
+    assert cycles is not None
+    assert str(cycles) in src.sources_used
+    assert len(src.sources_used[str(cycles)]) == 64

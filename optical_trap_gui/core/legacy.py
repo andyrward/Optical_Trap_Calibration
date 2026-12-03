@@ -128,6 +128,7 @@ class LegacySource:
                 self._note(mp)
         cp = self.cycles_path()
         if cp is not None:
+            self._note(cp)
             c = self._session_filter(pd.read_csv(cp, usecols=lambda x: x in ("session", "bead", "cal_flag"), low_memory=False))
             if "cal_flag" in c.columns:
                 for v in c.loc[c["bead"] == bead, "cal_flag"].dropna().astype(str):
