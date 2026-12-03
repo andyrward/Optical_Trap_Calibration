@@ -11,13 +11,36 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-RUN_TYPES = ("calibration", "step_voltage", "dynamic", "constant")
+RUN_TYPES = ("calibration", "tether_formation", "oscillator", "puppet")  # the optical_trap_toolbox names, modes 0-3
+PUPPET_SUBTYPES = ("dynamic", "constant")
 RUN_TYPE_HELP = {
-    "calibration": "power-spectrum calibration file (params hold a single 0, or the name is cal<N>mw)",
-    "step_voltage": "params mode 1: stepped voltages (the _target and _NT runs)",
-    "dynamic": "params mode 3 with a short top hold (a force-ramp run, rupture-force analysis)",
-    "constant": "params mode 3 with a long hold (a constant-force run, lifetime analysis)",
+    "calibration": "params mode 0: power-spectrum calibration file (a single 0, or the name is cal<N>mw)",
+    "tether_formation": "params mode 1: stepped voltages (the _target and _NT runs)",
+    "oscillator": "params mode 2: oscillator (low and high force holds)",
+    "puppet": "params mode 3: programmed schedule; subtype dynamic (short hold, rupture force) or constant (long hold, lifetime)",
 }
+# Names written by PR #47, still accepted on input and when reading stored inventories.
+RUN_TYPE_ALIASES = {"step_voltage": ("tether_formation", None), "dynamic": ("puppet", "dynamic"),
+                    "constant": ("puppet", "constant")}
+
+
+def normalize_run_type(run_type: str | None, subtype: str | None = None) -> tuple[str | None, str | None]:
+    """Map a type (or an alias) and optional subtype to the toolbox name plus subtype. Raises ValueError if unknown."""
+    if run_type is None:
+        return None, subtype
+    if run_type in RUN_TYPE_ALIASES:
+        run_type, alias_sub = RUN_TYPE_ALIASES[run_type]
+        if subtype and alias_sub and subtype != alias_sub:
+            raise ValueError(f"Subtype {subtype!r} contradicts the alias, which means {alias_sub!r}.")
+        subtype = subtype or alias_sub
+    if run_type not in RUN_TYPES:
+        raise ValueError(f"Unknown run type {run_type!r}. Use one of {RUN_TYPES} (aliases: {tuple(RUN_TYPE_ALIASES)}).")
+    if run_type == "puppet":
+        if subtype is not None and subtype not in PUPPET_SUBTYPES:
+            raise ValueError(f"Unknown puppet subtype {subtype!r}. Use one of {PUPPET_SUBTYPES}.")
+    elif subtype is not None:
+        raise ValueError(f"Only puppet runs have a subtype; got {subtype!r} for {run_type!r}.")
+    return run_type, subtype
 
 _BEAD_RE = re.compile(r"^bead_?(\d+)$", re.IGNORECASE)
 _BEAD_PREFIX_RE = re.compile(r"^bead_?(\d+)_", re.IGNORECASE)
@@ -59,7 +82,7 @@ class Params:
 
     @property
     def mode_code(self) -> int | None:
-        """The mode when all codes on the first line agree (3 puppet, 1 stepped voltages, 0 calibration), else None."""
+        """The mode when all codes on the first line agree (0 calibration, 1 tether formation, 2 oscillator, 3 puppet), else None."""
         if not self.mode_codes or len(set(self.mode_codes)) != 1:
             return None
         v = self.mode_codes[0]
@@ -137,6 +160,7 @@ class Detection:
     reasons: list[str]
     commanded_rate: float | None
     hold: dict[str, float] | None
+    suggested_subtype: str | None = None
 
 
 def detect_run_type(stem: str, params: Params | None) -> Detection:
@@ -166,7 +190,9 @@ def detect_run_type(stem: str, params: Params | None) -> Detection:
         reasons.append("the name looks like a calibration but the params are not a calibration")
         return Detection(None, True, reasons, None, None)
     if code == 1:
-        return Detection("step_voltage", False, [], None, None)
+        return Detection("tether_formation", False, [], None, None)
+    if code == 2:
+        return Detection("oscillator", False, [], None, None)
     if code == 3:
         if len(params.rows) < 3 or any(len(r) < 3 for r in params.rows[:3]):
             reasons.append("mode 3 params have fewer than 3 schedule rows")
@@ -176,14 +202,14 @@ def detect_run_type(stem: str, params: Params | None) -> Detection:
         if hold_s <= SHORT_HOLD_S:
             if name_constant:
                 reasons.append("params look like a dynamic run but the file name says constant")
-                return Detection("dynamic", True, reasons, rate, hold)
-            return Detection("dynamic", False, [], rate, hold)
+                return Detection("puppet", True, reasons, rate, hold, "dynamic")
+            return Detection("puppet", False, [], rate, hold, "dynamic")
         if hold_s >= LONG_HOLD_S:
             if name_rate and not name_constant:
                 reasons.append("params look like a constant-force run but the file name looks like a ramp-rate run")
-                return Detection("constant", True, reasons, None, hold)
-            return Detection("constant", False, [], None, hold)
+                return Detection("puppet", True, reasons, None, hold, "constant")
+            return Detection("puppet", False, [], None, hold, "constant")
         reasons.append(f"measurement-step hold of {hold_s} s is between the dynamic and constant ranges")
-        return Detection(None, True, reasons, rate, hold)
+        return Detection("puppet", True, reasons, rate, hold, None)
     reasons.append(f"unrecognised params mode {code}")
     return Detection(None, True, reasons, None, None)

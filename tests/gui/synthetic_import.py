@@ -26,10 +26,58 @@ def write_run(folder: Path, stem: str, params: str | None, *, voltage: bool = Tr
         (folder / f"{stem}_params.dat").write_text(params.replace("\n", "\r\n"))
 
 
+KBT = 4.114
+DT = 0.00071
+
+
+def ou_trace(n: int, fc: float, k: float, seed: int, *, sub_us: float = 5.0, exposure_ms: float = 0.65) -> np.ndarray:
+    """Positions (nm) of a bead in a trap (Ornstein-Uhlenbeck, corner frequency fc, stiffness k), as an edge tracker
+    records them: frames 0.71 / 0.72 ms apart, each the average over a 0.65 ms exposure. This is the process the
+    toolbox's aliased-Lorentzian model (filtpsdaliased) describes, so a correct fit recovers fc and k."""
+    from scipy.signal import lfilter
+
+    rng = np.random.default_rng(seed)
+    h = sub_us * 1e-6
+    steps = np.where(np.arange(n) % 2 == 0, 144, 142)  # 0.72 ms and 0.71 ms in 5 us steps
+    starts = np.concatenate([[0], np.cumsum(steps)[:-1]])
+    total = int(starts[-1] + steps[-1])
+    a = np.exp(-2 * np.pi * fc * h)
+    sd = np.sqrt(KBT / k)
+    noise = rng.normal(0, sd * np.sqrt(1 - a * a), size=total)
+    x, _ = lfilter([1.0], [1.0, -a], noise, zi=[a * rng.normal(0, sd)])
+    m = int(round(exposure_ms * 1e-3 / h))
+    c = np.concatenate([[0.0], np.cumsum(x)])
+    return (c[starts + m] - c[starts]) / m
+
+
+def write_cal(folder: Path, stem: str = "cal100mw", *, fc: float = 35.0, k: float = 0.006, n: int = 16384,
+              power: float = 101.3, sentinels: int = 0, params: str | None = CAL, seed: int = 0,
+              white_noise_nm: float = 0.0, drift_nm: float = 0.0) -> Path:
+    """A synthetic 7-column calibration file plus its _Voltage.dat (constant power) and _params.dat."""
+    folder.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed + 1000)
+    x = ou_trace(n, fc, k, seed) + (rng.normal(0, white_noise_nm, size=n) if white_noise_nm else 0.0)
+    t = np.arange(n) * DT
+    if drift_nm:  # slow wander below the fit window: inflates the variance (equipartition) but not the fitted PSD
+        x = x + drift_nm * np.sin(2 * np.pi * 1.5 * t)
+    c1, c3 = 4000 + x + 0.5, 6000 + x - 0.5  # track 1 = (col1 + col3) / 2 - 5000
+    cols = np.column_stack([t, c1, 8000 + 0 * t, c3, 9000 + 0 * t, np.full(n, 7.0), np.zeros(n)])
+    if sentinels:
+        idx = rng.choice(np.arange(10, n - 10), size=sentinels, replace=False)
+        cols[idx, 2] = -30.27
+        cols[idx, 1] = -30.27  # the lost edge also corrupts track 1, as in the real Bead 2 file
+    path = folder / f"{stem}.dat"
+    np.savetxt(path, cols, fmt="%.5f", delimiter="\t", newline="\r\n")
+    (folder / f"{stem}_Voltage.dat").write_text(",".join(f"{power:.6f},5.000000" for _ in range(n)))
+    if params is not None:
+        (folder / f"{stem}_params.dat").write_text(params.replace("\n", "\r\n"))
+    return path
+
+
 def make_raw(root: Path) -> Path:
     b1, b2 = root / "Bead_1", root / "Bead_2"
-    write_run(b1, "cal100mw", CAL, seed=1)
-    write_run(b2, "cal100mw", CAL, seed=2)
+    write_cal(b1, n=8192, seed=5)   # seeds chosen so these short traces fit inside the default thresholds
+    write_cal(b2, n=8192, seed=10)
     write_run(b2, "tether1_ppt_100", SCHEDULE_DYNAMIC.format(rate=100), seed=3)
     write_run(b2, "tether1_ppt_1000", SCHEDULE_DYNAMIC.format(rate=1000), seed=4)
     write_run(b2, "tether1_target", STEPS, seed=5)

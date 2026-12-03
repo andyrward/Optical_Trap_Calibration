@@ -25,21 +25,49 @@ def test_read_params_problems(tmp_path):
     assert _params(tmp_path, "3\t1\t3\t3\n1\t2\t3\t4\n").mode_code is None
 
 
-@pytest.mark.parametrize("stem,text,expected,uncertain", [
-    ("tether1_ppt_100", SCHEDULE_DYNAMIC.format(rate=100), "dynamic", False),
-    ("tether2_ppt_constant_5pN", SCHEDULE_CONSTANT, "constant", False),
-    ("tether1_target", STEPS, "step_voltage", False),
-    ("cal100mw", CAL, "calibration", False),
-    ("Bead1_Cal100mw", CAL, "calibration", False),
+@pytest.mark.parametrize("stem,text,expected,subtype", [
+    ("tether1_ppt_100", SCHEDULE_DYNAMIC.format(rate=100), "puppet", "dynamic"),
+    ("tether2_ppt_constant_5pN", SCHEDULE_CONSTANT, "puppet", "constant"),
+    ("tether1_target", STEPS, "tether_formation", None),
+    ("tether1_osc", "2\t2\t2\t2\n6.0\t2.0\t8.0\t2.0\n", "oscillator", None),
+    ("cal100mw", CAL, "calibration", None),
+    ("Bead1_Cal100mw", CAL, "calibration", None),
 ])
-def test_detect_confident(tmp_path, stem, text, expected, uncertain):
+def test_detect_confident(tmp_path, stem, text, expected, subtype):
     d = rf.detect_run_type(stem, _params(tmp_path, text))
-    assert (d.suggested_type, d.uncertain) == (expected, uncertain) and d.reasons == []
+    assert (d.suggested_type, d.suggested_subtype, d.uncertain) == (expected, subtype, False) and d.reasons == []
+
+
+def test_run_type_names_match_the_toolbox():
+    import optical_trap_toolbox as tb
+
+    src = open(tb.__file__).read()
+    for code, name in enumerate(rf.RUN_TYPES):
+        assert f'{code}: "{name}"' in src
+
+
+@pytest.mark.parametrize("given,expected", [
+    (("step_voltage", None), ("tether_formation", None)),
+    (("dynamic", None), ("puppet", "dynamic")),
+    (("constant", None), ("puppet", "constant")),
+    (("puppet", "constant"), ("puppet", "constant")),
+    (("puppet", None), ("puppet", None)),
+    (("oscillator", None), ("oscillator", None)),
+])
+def test_normalize_run_type_aliases(given, expected):
+    assert rf.normalize_run_type(*given) == expected
+
+
+@pytest.mark.parametrize("given", [("mystery", None), ("puppet", "fast"), ("tether_formation", "dynamic"),
+                                   ("dynamic", "constant")])
+def test_normalize_run_type_rejects(given):
+    with pytest.raises(ValueError):
+        rf.normalize_run_type(*given)
 
 
 def test_dynamic_rate_comes_from_params_not_the_name(tmp_path):
     d = rf.detect_run_type("tether1_ppt", _params(tmp_path, SCHEDULE_DYNAMIC.format(rate=1000)))
-    assert d.suggested_type == "dynamic" and d.commanded_rate == 1000.0
+    assert (d.suggested_type, d.suggested_subtype, d.commanded_rate) == ("puppet", "dynamic", 1000.0)
 
 
 @pytest.mark.parametrize("stem,text", [

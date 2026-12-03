@@ -95,13 +95,15 @@ def test_approve_without_process_builds_the_payload_at_commit(db, imp):
     assert imp.commit()["version"] == "v001"
 
 
-def test_calibration_without_old_row_is_a_reference_only(db, raw, tmp_path):
+def test_calibration_without_old_row_falls_back_to_its_own_raw_fit(db, raw, tmp_path):
     legacy = make_legacy(tmp_path / "lg2")
     imp = StagingImport.scan(db, raw, "2026-11-19", legacy_root=legacy)
     k = "Bead_2/cal100mw"
     imp.preview(k)
     pd.DataFrame({"bead": ["Bead_1"], "k_per_mw_clean": [5e-5]}).to_csv(legacy / "calibration" / "calibration_track1_per_bead.csv", index=False)
-    assert imp.process(k)["payload"]["kind"] == "none"
+    payload = imp.process(k)["payload"]
+    assert payload["kind"] == "raw_calibration"  # Bead 2's own file, never Bead 1's old row
+    assert (imp.dir / payload["figure"]).stat().st_size > 10_000
 
 
 def test_legacy_session_value_may_differ_from_the_label(db, raw, tmp_path):

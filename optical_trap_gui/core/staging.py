@@ -9,6 +9,7 @@ touching earlier ones.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -20,6 +21,7 @@ from typing import Any, Mapping, Sequence
 import pandas as pd
 
 from . import rawfiles as rf
+from . import calibration as cal
 from .legacy import LegacySource
 from .manifest import safe_rel_path, sha256_file
 from .store import Database, Session, _now, _check_label, read_parquet, write_parquet
@@ -109,8 +111,10 @@ def _discover(raw_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
             "file_info": {},
             "status": "pending",
             "suggested_type": suggested,
+            "suggested_subtype": det.suggested_subtype,
             "type_uncertain": bool(det.uncertain or suggested is None),
             "run_type": None,
+            "run_subtype": None,
             "type_source": None,
             "commanded_rate": det.commanded_rate,
             "hold": det.hold,
@@ -136,12 +140,22 @@ class StagingImport:
             raise KeyError(f"No staging import {import_id!r} in this database.")
         self.data: dict[str, Any] = json.loads(path.read_text())
         self._legacy: LegacySource | None = None
+        for it in self.data["items"]:  # staging files written by PR #47 used step_voltage / dynamic / constant
+            it.setdefault("suggested_subtype", None)
+            it.setdefault("run_subtype", None)
+            if it.get("suggested_type") in rf.RUN_TYPE_ALIASES:
+                it["suggested_type"], sub = rf.RUN_TYPE_ALIASES[it["suggested_type"]]
+                it["suggested_subtype"] = it["suggested_subtype"] or sub
+            if it.get("run_type") in rf.RUN_TYPE_ALIASES:
+                it["run_type"], sub = rf.RUN_TYPE_ALIASES[it["run_type"]]
+                it["run_subtype"] = it["run_subtype"] or sub
 
     # ------------------------------------------------------------------ create
     @classmethod
     def scan(cls, db: Database, raw_dir: str | Path, session: str, *, import_id: str | None = None, notes: str = "",
              legacy_root: str | Path | None = None, legacy_cal_csv: str | Path | None = None,
-             legacy_session_value: str | None = None) -> "StagingImport":
+             legacy_session_value: str | None = None,
+             cal_settings: cal.CalibrationSettings | Mapping[str, Any] | None = None) -> "StagingImport":
         """List what is in ``raw_dir`` as pending items. The master store is not changed."""
         _check_label(session)
         raw_dir = Path(raw_dir)
@@ -166,7 +180,10 @@ class StagingImport:
             src = LegacySource(Path(legacy["root"]), legacy["session_value"], Path(legacy["cal_csv"]) if legacy["cal_csv"] else None)
             legacy["resolved"] = src.describe()
         sdir.mkdir(parents=True)
-        data = {"staging_schema": STAGING_SCHEMA, "import_id": import_id, "created": _now(), "session": session,
+        if isinstance(cal_settings, Mapping):
+            cal_settings = cal.CalibrationSettings(**cal_settings)
+        cal_settings = cal_settings or cal.CalibrationSettings()
+        data = {"staging_schema": STAGING_SCHEMA, "cal_settings": dataclasses.asdict(cal_settings), "import_id": import_id, "created": _now(), "session": session,
                 "raw_dir": str(raw_dir.resolve()), "notes": notes, "notes_files": notes_files, "legacy": legacy,
                 "items": items, "history": [{"time": _now(), "item": None, "event": "scan",
                                              "detail": f"{len(items)} items found, {len(notes_files)} note files"}]}
@@ -219,8 +236,20 @@ class StagingImport:
             self._legacy = LegacySource(Path(lg["root"]), lg["session_value"], Path(lg["cal_csv"]) if lg["cal_csv"] else None)
         return self._legacy
 
+    def _effective(self, it: dict[str, Any]) -> tuple[str | None, str | None]:
+        """(run type, puppet subtype) from a hand label, or from a confident suggestion."""
+        if it["run_type"]:
+            return it["run_type"], it.get("run_subtype")
+        if it["type_uncertain"]:
+            return None, None
+        return it["suggested_type"], it.get("suggested_subtype")
+
     def _effective_type(self, it: dict[str, Any]) -> str | None:
-        return it["run_type"] or (None if it["type_uncertain"] else it["suggested_type"])
+        return self._effective(it)[0]
+
+    @property
+    def cal_settings(self) -> cal.CalibrationSettings:
+        return cal.CalibrationSettings(**self.data.get("cal_settings", {}))
 
     def _set_status(self, it: dict[str, Any], status: str, event: str, detail: str = "") -> None:
         old = it["status"]
@@ -264,7 +293,10 @@ class StagingImport:
         else:
             self._log(it["id"], "preview")
         self._save()
-        return json.loads(json.dumps(it, default=str))
+        out = json.loads(json.dumps(it, default=str))
+        fig = self.figure_path(item_id)
+        out["figure_path"] = str(fig) if fig is not None and fig.is_file() else None
+        return out
 
     def process(self, item_id: str) -> dict[str, Any]:
         """Prepare the proposed data for an item and mark it ``processed``.
@@ -280,11 +312,7 @@ class StagingImport:
             raise StagedFileChanged(f"Raw file(s) changed since the scan: {', '.join(changed)}. Scan again.")
         if it["summary"] is None:
             it["summary"] = {"dat": rf.dat_summary(self.raw_dir / it["files"]["dat"])}
-        lg = self._legacy_source()
-        payload: dict[str, Any] = {"kind": "none"}
-        if lg is not None and it["bead"]:
-            payload = self._build_legacy_payload(it, lg)
-        it["payload"] = payload
+        it["payload"] = payload = self._build_payload(it)
         if it["status"] == "approved":  # re-processing refreshes the proposal and keeps the approval
             self._log(it["id"], "process", payload.get("detail", ""))
         else:
@@ -292,21 +320,86 @@ class StagingImport:
         self._save()
         return json.loads(json.dumps(it, default=str))
 
+    def _build_payload(self, it: dict[str, Any]) -> dict[str, Any]:
+        """The proposal for one item: a raw PSD fit (with its figure) for a calibration, legacy tables if staged."""
+        lg = self._legacy_source()
+        if self._effective_type(it) == "calibration" and it["bead"]:
+            return self._build_calibration_payload(it, lg)
+        if lg is not None and it["bead"]:
+            return self._build_legacy_payload(it, lg)
+        return {"kind": "none"}
+
+    def _fit_into(self, it: dict[str, Any], folder: Path) -> dict[str, Any]:
+        """Run the raw PSD fit for a calibration item and write record, arrays and the PSD-fit PNG into ``folder``."""
+        res = cal.calibrate_bead(self.session_label, it["bead"], self.raw_dir, it["files"]["dat"], self.cal_settings)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "fit_record.json").write_text(cal.record_to_json(res.record))
+        write_parquet(res.psd, folder / "psd.parquet")
+        fig = cal.write_psd_figure(res.record, res.psd, folder / "psd_fit.png")
+        keys = ("fc_clean_hz", "k_pn_nm_clean", "k_per_mw_clean", "power_mw", "equipartition_over_psd",
+                "rms_log10_clean", "n_sentinel_frames", "cal_flag")
+        return {"figure": str(fig.relative_to(self.dir)), "record": {k: res.record[k] for k in keys},
+                "caption": res.caption}
+
+    def _build_calibration_payload(self, it: dict[str, Any], lg: LegacySource | None) -> dict[str, Any]:
+        pdir = self.dir / "payloads" / _slug(it["id"])
+        if pdir.exists():
+            shutil.rmtree(pdir)
+        try:
+            fit = self._fit_into(it, pdir)
+        except (cal.CalibrationError, RuntimeError, ValueError) as exc:
+            return {"kind": "none", "error": str(exc), "detail": f"PSD fit failed: {exc}"}
+        base = {"dir": str(pdir.relative_to(self.dir)), "figure": fit["figure"], "fit": fit["record"],
+                "caption": fit["caption"]}
+        if lg is not None:
+            lg.sources_used.clear()
+            old = lg.cal_payload(it["bead"], self.session_label)
+            if old is not None:
+                write_parquet(old, pdir / "calibration.parquet")
+                flag = str(old["cal_flag"].iloc[0])
+                return {**base, "kind": "legacy_calibration", "cal_flag": flag, "sources": dict(lg.sources_used),
+                        "detail": f"old calibration row found (cal_flag={flag!r}); raw refit fc = "
+                                  f"{fit['record']['fc_clean_hz']:.2f} Hz, k/mW = {fit['record']['k_per_mw_clean']:.4e}"}
+        flag = fit["record"]["cal_flag"]
+        return {**base, "kind": "raw_calibration", "cal_flag": flag,
+                "detail": f"fc = {fit['record']['fc_clean_hz']:.2f} Hz, k = {fit['record']['k_pn_nm_clean']:.6f} pN/nm, "
+                          f"k/mW = {fit['record']['k_per_mw_clean']:.4e}; flags: {flag or 'none'}"}
+
+    def figure_path(self, item_id: str) -> Path | None:
+        """Absolute path of the PSD-fit PNG from the last process step, or None."""
+        it = self._item(item_id)
+        rel = (it.get("payload") or {}).get("figure")
+        return self.dir / rel if rel else None
+
+    def plot(self, item_id: str, out: str | Path | None = None) -> Path:
+        """Write the PSD-fit PNG for a calibration item and return its path. The item's status is not changed."""
+        it = self._item(item_id)
+        if self._effective_type(it) != "calibration" and it["kind"] != "calibration":
+            raise StagingError(f"{item_id!r} is not a calibration item; PSD-fit figures are made for calibrations.")
+        path = self.figure_path(item_id)
+        if path is None or not path.is_file():
+            if not it["bead"]:
+                raise StagingError(f"{item_id!r} has no bead. Set it with label_keys first.")
+            try:
+                fit = self._fit_into(it, self.dir / "previews" / _slug(it["id"]))
+            except (cal.CalibrationError, RuntimeError, ValueError) as exc:
+                raise StagingError(f"PSD fit failed for {item_id!r}: {exc}") from exc
+            path = self.dir / fit["figure"]
+        self._log(it["id"], "plot", str(path))
+        self._save()
+        if out is not None:
+            out = Path(out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, out)
+            return out
+        return path
+
     def _build_legacy_payload(self, it: dict[str, Any], lg: LegacySource) -> dict[str, Any]:
         pdir = self.dir / "payloads" / _slug(it["id"])
         if pdir.exists():
             shutil.rmtree(pdir)
         lg.sources_used.clear()
         etype = self._effective_type(it)
-        if etype == "calibration":
-            cal = lg.cal_payload(it["bead"], self.session_label)
-            if cal is None:
-                return {"kind": "none", "detail": "the old analysis has no calibration row for this bead"}
-            pdir.mkdir(parents=True)
-            write_parquet(cal, pdir / "calibration.parquet")
-            flag = str(cal["cal_flag"].iloc[0])
-            return {"kind": "legacy_calibration", "dir": str(pdir.relative_to(self.dir)), "cal_flag": flag,
-                    "sources": dict(lg.sources_used), "detail": f"calibration row found (cal_flag={flag!r})"}
         if etype is None:
             return {"kind": "none", "detail": "run type not decided yet"}
         res = lg.run_payload(it["bead"], it["tether"], it["run"], self.session_label)
@@ -321,29 +414,36 @@ class StagingImport:
         return {"kind": "legacy_run", "dir": str(pdir.relative_to(self.dir)), "rows": counts,
                 "sources": dict(lg.sources_used), "detail": f"rows found: {counts}"}
 
-    def label_run_type(self, item_id: str, run_type: str, *, commanded_rate: float | None = None) -> dict[str, Any]:
-        """Set the run type by hand. This is required before approving an item whose type is uncertain."""
-        if run_type not in rf.RUN_TYPES:
-            raise StagingError(f"Unknown run type {run_type!r}. Use one of {rf.RUN_TYPES}.")
+    def label_run_type(self, item_id: str, run_type: str, *, subtype: str | None = None,
+                       commanded_rate: float | None = None) -> dict[str, Any]:
+        """Set the run type by hand (toolbox names; step_voltage, dynamic and constant are accepted as aliases).
+
+        This is required before approving an item whose type is uncertain. A puppet run needs a subtype.
+        """
+        try:
+            run_type, subtype = rf.normalize_run_type(run_type, subtype)
+        except ValueError as exc:
+            raise StagingError(str(exc)) from exc
         it = self._item(item_id)
         self._guard_not_committed(it)
-        it["run_type"], it["type_source"] = run_type, "manual"
+        if run_type == "puppet" and subtype is None:
+            raise StagingError(f"A puppet run needs a subtype: one of {rf.PUPPET_SUBTYPES}.")
+        if subtype == "dynamic" and commanded_rate is None and it["commanded_rate"] is None:
+            raise StagingError("A dynamic run needs a commanded rate (params did not give one); pass commanded_rate.")
+        it["run_type"], it["run_subtype"], it["type_source"] = run_type, subtype, "manual"
         it["kind"] = "calibration" if run_type == "calibration" else "run"
-        if run_type == "dynamic":
+        if subtype == "dynamic":
             if commanded_rate is not None:
                 it["commanded_rate"] = float(commanded_rate)
-            elif it["commanded_rate"] is None:
-                raise StagingError("A dynamic run needs a commanded rate (params did not give one); pass commanded_rate.")
         else:
             it["commanded_rate"] = None
+        label = run_type + (f"/{subtype}" if subtype else "")
         if it["status"] == "approved":  # a changed label has to be approved again
-            self._set_status(it, "viewed", "label", f"run_type={run_type}; approval withdrawn")
+            self._set_status(it, "viewed", "label", f"run_type={label}; approval withdrawn")
         else:
-            self._log(it["id"], "label", f"run_type={run_type}")
+            self._log(it["id"], "label", f"run_type={label}")
         if it["payload"]:
             it["payload"] = None
-        if it["kind"] == "run" and not it["tether"]:
-            it["tether"] = ""
         self._save()
         return dict(it)
 
@@ -374,7 +474,7 @@ class StagingImport:
         self._guard_not_committed(it)
         if it["status"] == "pending":
             raise StagingError(f"{item_id!r} has not been viewed yet. Preview it before approving.")
-        etype = self._effective_type(it)
+        etype, esub = self._effective(it)
         if etype is None:
             raise StagingError(
                 f"{item_id!r} has an uncertain run type ({'; '.join(it['flags']) or 'no evidence'}). "
@@ -383,15 +483,22 @@ class StagingImport:
             raise StagingError(f"{item_id!r} has no bead. Set it with label_keys first.")
         if it["kind"] == "run" and not it["tether"]:
             raise StagingError(f"{item_id!r} has no tether. Set it with label_keys first.")
-        if etype == "dynamic" and it["commanded_rate"] is None:
+        if etype == "puppet" and esub is None:
+            raise StagingError(f"{item_id!r} is a puppet run with no subtype. Label it dynamic or constant first.")
+        if esub == "dynamic" and it["commanded_rate"] is None:
             raise StagingError(f"{item_id!r} is dynamic but has no commanded rate.")
         changed = self.changed_files(item_id)
         if changed:
             raise StagedFileChanged(f"Raw file(s) changed since the scan: {', '.join(changed)}. Scan again before approving.")
         it["run_type"] = it["run_type"] or etype
+        it["run_subtype"] = it.get("run_subtype") or esub
         it["type_source"] = it["type_source"] or "params"
         it["reason"] = ""
-        self._set_status(it, "approved", "approve", f"run_type={it['run_type']} ({it['type_source']})")
+        detail = f"run_type={it['run_type']}" + (f"/{it['run_subtype']}" if it["run_subtype"] else "") + f" ({it['type_source']})"
+        flag = (it.get("payload") or {}).get("cal_flag")
+        if flag:  # approving a flagged calibration is the explicit sign-off; the flag stays on the record
+            detail += f"; approved with calibration flag: {flag}"
+        self._set_status(it, "approved", "approve", detail)
         self._save()
         return dict(it)
 
@@ -438,9 +545,11 @@ class StagingImport:
                 raise StagedFileChanged(f"{it['id']!r}: raw file(s) changed since the scan: {', '.join(changed)}.")
         label = self.session_label
         for it in chosen:
-            if it["payload"] is None:  # build the proposed legacy tables now if the item was approved without a process step
-                lg = self._legacy_source()
-                it["payload"] = self._build_legacy_payload(it, lg) if lg is not None and it["bead"] else {"kind": "none"}
+            if it["payload"] is None:  # build the proposal now if the item was approved without a process step
+                it["payload"] = self._build_payload(it)
+            if it["kind"] == "calibration" and it["payload"]["kind"] not in ("raw_calibration", "legacy_calibration"):
+                raise StagingError(f"{it['id']!r}: no calibration to commit ({it['payload'].get('detail', 'no fit')}). "
+                                   "Reject or skip it, or fix the file and scan again.")
         exists = label in self.db.list_sessions()
         sess: Session | None = self.db.session(label) if exists else None
         if sess is not None and Path(sess.raw_root).resolve() != self.raw_dir.resolve():
@@ -448,22 +557,23 @@ class StagingImport:
                 f"Session {label!r} already references raw root {str(sess.raw_root)!r}, but this import scanned "
                 f"{str(self.raw_dir)!r}. Remap the session's raw root first, or scan the same folder.")
         inv_old = sess.read_inventory() if sess is not None else None
-        cal_old = sess.read_calibration() if sess is not None else None
-        rows, cal_rows = [], []
+        rows, cal_items = [], []
         for it in chosen:
             tether = "" if it["kind"] == "calibration" else it["tether"]
             run = it["run"]
             key = (it["kind"], it["bead"], tether, run)
-            if inv_old is not None and ((inv_old["kind"] == key[0]) & (inv_old["bead"] == key[1]) &
-                                        (inv_old["tether"] == key[2]) & (inv_old["run"] == key[3])).any():
+            in_inventory = inv_old is not None and ((inv_old["kind"] == key[0]) & (inv_old["bead"] == key[1]) &
+                                                    (inv_old["tether"] == key[2]) & (inv_old["run"] == key[3])).any()
+            if it["kind"] == "calibration":
+                cal_items.append(it)  # a calibration may be fitted again: it becomes a new version of that bead
+                if in_inventory:
+                    continue
+            elif in_inventory:
                 raise StagingError(f"{it['id']!r} is already in session {label!r}.")
-            if it["kind"] == "calibration" and it["payload"]["kind"] == "legacy_calibration":
-                if cal_old is not None and (cal_old["bead"] == it["bead"]).any():
-                    raise StagingError(f"A calibration for {it['bead']} is already recorded in session {label!r}.")
-                cal_rows.append(read_parquet(self.dir / it["payload"]["dir"] / "calibration.parquet"))
             flags = list(it["flags"])
             rows.append({
                 "kind": it["kind"], "bead": it["bead"], "tether": tether, "run": run, "run_type": it["run_type"],
+                "run_subtype": it.get("run_subtype"),
                 "commanded_rate": it["commanded_rate"] if it["commanded_rate"] is not None else float("nan"),
                 "dat_rel": it["files"]["dat"], "voltage_rel": it["files"].get("voltage"),
                 "params_rel": it["files"].get("params"),
@@ -479,17 +589,36 @@ class StagingImport:
         version = None
         if run_items:
             version = self._write_version(sess, run_items, notes)
-        if cal_rows:
-            sess.append_calibration(pd.concat(cal_rows, ignore_index=True))
-        inv = pd.DataFrame(rows)
-        inv["mode_code"] = pd.array(inv["mode_code"], dtype="Int64")
-        sess.append_inventory(inv)
+        cal_versions = {}
+        for it in cal_items:
+            cal_versions[it["id"]] = self._commit_calibration(sess, it)
+        if rows:
+            inv = pd.DataFrame(rows)
+            inv["mode_code"] = pd.array(inv["mode_code"], dtype="Int64")
+            sess.append_inventory(inv)
         for it in chosen:
-            it["committed"] = {"time": _now(), "version": version if it in run_items else None, "session": label}
-            self._log(it["id"], "commit", f"session={label} version={version}")
+            v = cal_versions.get(it["id"]) or (version if it in run_items else None)
+            it["committed"] = {"time": _now(), "version": v, "session": label}
+            self._log(it["id"], "commit", f"session={label} version={v}")
         self._save()
         return {"session": label, "committed": [i["id"] for i in chosen], "version": version,
-                "n_calibrations": len(cal_rows), "n_raw_files": len(rel_files)}
+                "n_calibrations": len(cal_items), "calibration_versions": cal_versions, "n_raw_files": len(rel_files)}
+
+    def _commit_calibration(self, sess: Session, it: dict[str, Any]) -> str:
+        """Write one approved calibration as a new version of its bead, with the PSD-fit PNG and arrays."""
+        pdir = self.dir / it["payload"]["dir"]
+        fit = json.loads((pdir / "fit_record.json").read_text())
+        if it["payload"]["kind"] == "legacy_calibration":
+            rec = read_parquet(pdir / "calibration.parquet").iloc[0].to_dict()
+            rec.update({"figure_source": "raw refit of the same file (preview of the imported values)",
+                        "refit_fc_clean_hz": fit["fc_clean_hz"], "refit_k_per_mw_clean": fit["k_per_mw_clean"],
+                        "refit_cal_flag": fit["cal_flag"]})
+        else:
+            rec = fit
+        rec.update({"import_id": self.import_id, "approved_item": it["id"],
+                    "figure_caption": fit["figure_caption"] if it["payload"]["kind"] == "raw_calibration"
+                    else "Imported values; figure is a raw refit of the same file. " + fit["figure_caption"]})
+        return sess.add_calibration_version(rec, figure=pdir / "psd_fit.png", psd=read_parquet(pdir / "psd.parquet"))
 
     def _write_version(self, sess: Session, run_items: list[dict[str, Any]], notes: str) -> str:
         cycles, metas, tables = [], [], {}

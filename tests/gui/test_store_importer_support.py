@@ -47,12 +47,18 @@ def test_inventory_and_calibration_records_are_not_overwritten(db, raw_tree):
         s.append_inventory(inv_row().assign(session="zzz"))
     with pytest.raises(ValueError, match="Duplicate"):
         s.append_inventory(pd.concat([inv_row(run="a"), inv_row(run="a")]))
-    s.append_calibration(pd.DataFrame({"bead": ["Bead_2"], "cal_flag": ["x"], "k": [1.0]}))
-    with pytest.raises(ValueError, match="already recorded"):
-        s.append_calibration(pd.DataFrame({"bead": ["Bead_2"]}))
+    assert s.append_calibration(pd.DataFrame({"bead": ["Bead_2"], "cal_flag": ["x"], "k": [1.0]})) == ["v001"]
+    # a second calibration for the same bead is a new version; the first is not changed
+    assert s.append_calibration(pd.DataFrame({"bead": ["Bead_2"]})) == ["v002"]
+    assert s.calibration_versions("Bead_2") == ["v001", "v002"]
+    assert s.read_calibration().set_index("cal_version").loc["v001", "cal_flag"] == "x"
     with pytest.raises(ValueError, match="'bead'"):
         s.append_calibration(pd.DataFrame({"x": [1]}))
-    assert db.catalog_query("select cal_flag from calibrations") == [{"cal_flag": "x"}]
+    with pytest.raises(ValueError, match="Duplicate bead"):
+        s.append_calibration(pd.DataFrame({"bead": ["Bead_3", "Bead_3"]}))
+    rows = db.catalog_query("select cal_version, cal_flag, is_active from calibrations order by cal_version")
+    assert rows == [{"cal_version": "v001", "cal_flag": "x", "is_active": 0},
+                    {"cal_version": "v002", "cal_flag": "", "is_active": 1}]
 
 
 def test_catalog_with_inventory_rebuilds_identically(db, raw_tree):
