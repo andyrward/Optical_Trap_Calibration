@@ -108,7 +108,7 @@ def test_unknown_and_unsafe_paths_are_rejected(db, raw_tree):
     s = db.add_session("s1", raw_tree)
     with pytest.raises(RawFileError):
         s.resolve_raw("Bead_9/nope.dat")
-    for bad in ("../outside.dat", "/etc/passwd"):
+    for bad in ("../outside.dat", "/etc/passwd", "C:/outside.dat", "C:\\outside.dat", "\\\\server\\share\\outside.dat"):
         with pytest.raises(ValueError):
             s.resolve_raw(bad)
 
@@ -189,6 +189,20 @@ def test_tables_cannot_mix_sessions_or_use_bad_names(db, raw_tree):
         with pytest.raises(ProcessingVersionError):
             s.new_processing_version({}, {name: cycles_frame()})
     assert s.processing_versions() == []  # failed writes leave no half-made version
+
+
+def test_failed_processing_write_removes_partial_version(db, raw_tree, monkeypatch):
+    s = db.add_session("s1", raw_tree)
+
+    def fail_write(_df, _path, **_kwargs):
+        raise OSError("simulated write failure")
+
+    monkeypatch.setattr("optical_trap_gui.core.store.write_parquet", fail_write)
+    with pytest.raises(OSError, match="simulated write failure"):
+        s.new_processing_version({}, {"cycles": cycles_frame()})
+
+    assert s.processing_versions() == []
+    assert not (s.processing_dir / "v001").exists()
 
 
 def test_parquet_files_carry_the_schema_version(db, raw_tree):

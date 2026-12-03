@@ -10,7 +10,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pandas as pd
 
@@ -41,8 +41,17 @@ def sha256_file(path: str | Path) -> str:
 
 def safe_rel_path(rel: str) -> str:
     """Normalise a relative path to POSIX form and reject absolute paths or any ``..`` component."""
-    pure = PurePosixPath(str(rel).replace("\\", "/"))
-    if pure.is_absolute() or ".." in pure.parts or not pure.parts or str(pure) == ".":
+    value = str(rel)
+    pure = PurePosixPath(value.replace("\\", "/"))
+    windows = PureWindowsPath(value)
+    if (
+        pure.is_absolute()
+        or windows.is_absolute()
+        or bool(windows.drive)
+        or ".." in pure.parts
+        or not pure.parts
+        or str(pure) == "."
+    ):
         raise ValueError(f"Unsafe raw-file path {rel!r}: it must be relative and stay inside the raw root.")
     return str(pure)
 

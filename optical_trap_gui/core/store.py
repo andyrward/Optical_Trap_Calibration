@@ -23,9 +23,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
-import tempfile
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -506,29 +506,46 @@ class Session:
         n = (int(_VERSION_RE.match(existing[-1]).group(1)) + 1) if existing else 1
         version = f"v{n:03d}"
         vdir = self.processing_dir / version
+        active_path = self.processing_dir / "active.json"
+        active_before = active_path.read_bytes() if active_path.exists() else None
         vdir.mkdir(parents=True, exist_ok=False)  # never overwrites an existing version
-        written = []
-        for name, df in prepared.items():
-            path = vdir / f"{name}.parquet"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            write_parquet(df, path)
-            os.chmod(path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
-            written.append({"name": name, "rows": int(len(df)), "sha256": _sha256_bytes_of_file(path)})
-        _write_json(vdir / "processing.json", {
-            "version": version,
-            "session": self.label,
-            "created": _now(),
-            "parameters": dict(parameters),
-            "notes": notes,
-            "code": _tool_version(),
-            "schema_version": SCHEMA_VERSION,
-            "raw_manifest_sha256": _sha256_bytes_of_file(self.dir / "raw_manifest.csv"),
-            "tables": written,
-        })
-        os.chmod(vdir / "processing.json", stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
-        if activate:
-            _write_json(self.processing_dir / "active.json", {"version": version, "set": _now()})
-        self.db.refresh_catalog(self.label)
+        try:
+            written = []
+            for name, df in prepared.items():
+                path = vdir / f"{name}.parquet"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                write_parquet(df, path)
+                os.chmod(path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+                written.append({"name": name, "rows": int(len(df)), "sha256": _sha256_bytes_of_file(path)})
+            _write_json(vdir / "processing.json", {
+                "version": version,
+                "session": self.label,
+                "created": _now(),
+                "parameters": dict(parameters),
+                "notes": notes,
+                "code": _tool_version(),
+                "schema_version": SCHEMA_VERSION,
+                "raw_manifest_sha256": _sha256_bytes_of_file(self.dir / "raw_manifest.csv"),
+                "tables": written,
+            })
+            os.chmod(vdir / "processing.json", stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+            if activate:
+                _write_json(self.processing_dir / "active.json", {"version": version, "set": _now()})
+            self.db.refresh_catalog(self.label)
+        except Exception:
+            shutil.rmtree(vdir, ignore_errors=True)
+            if activate:
+                if active_before is None:
+                    active_path.unlink(missing_ok=True)
+                else:
+                    active_path.write_bytes(active_before)
+            active_tmp = active_path.with_suffix(active_path.suffix + ".tmp")
+            active_tmp.unlink(missing_ok=True)
+            try:
+                self.db.refresh_catalog(self.label)
+            except Exception:
+                pass
+            raise
         return version
 
     def processing_info(self, version: str | None = None) -> dict:
