@@ -1,0 +1,527 @@
+"""Staged import: scan a raw folder, review each item by hand, and commit only what was approved.
+
+``scan`` never writes to the master store. It writes a staging import under ``<db_root>/staging/<import_id>/`` holding a
+pending list. Each item then moves through the statuses below, and only ``approved`` items reach the store, by reference
+with a SHA-256 manifest. Every status change is logged with a time, and ``reject`` and ``skip`` need a reason. Rejected
+and skipped items stay in the list and can be reviewed again, and a later commit adds a new processing version without
+touching earlier ones.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import shutil
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import pandas as pd
+
+from . import rawfiles as rf
+from .legacy import LegacySource
+from .manifest import safe_rel_path, sha256_file
+from .store import Database, Session, _now, _check_label, read_parquet, write_parquet
+
+STATUSES = ("pending", "viewed", "processed", "approved", "rejected", "skipped")
+STAGING_SCHEMA = 1
+_IMPORT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+class StagingError(ValueError):
+    """A staging action that is not allowed (for example approving an item whose run type is uncertain)."""
+
+
+class StagedFileChanged(StagingError):
+    """A raw file changed or disappeared between the scan and now."""
+
+
+# --------------------------------------------------------------------------- helpers
+def _slug(item_id: str) -> str:
+    return item_id.replace("/", "__")
+
+
+def _atomic_write_json(path: Path, obj: Any) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, sort_keys=True, default=str) + "\n")
+    os.replace(tmp, path)
+
+
+def staging_root(db: Database) -> Path:
+    return db.root / "staging"
+
+
+def list_imports(db: Database) -> list[str]:
+    root = staging_root(db)
+    return sorted(p.name for p in root.iterdir() if (p / "staging.json").is_file()) if root.is_dir() else []
+
+
+def _discover(raw_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Find run and calibration candidates and note files. Companion files are found by name next to each ``.dat``."""
+    items: list[dict[str, Any]] = []
+    notes: list[str] = []
+    used_ids: set[str] = set()
+    for path in sorted(raw_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(raw_dir).as_posix()
+        name = path.name
+        low = name.lower()
+        if low.endswith(".txt"):
+            notes.append(rel)
+            continue
+        if not low.endswith(".dat") or low.endswith("_voltage.dat") or low.endswith("_params.dat"):
+            continue
+        stem = name[: -len(".dat")]
+        parent_rel = path.parent.relative_to(raw_dir).as_posix()
+        bead = None
+        for part in Path(parent_rel).parts:
+            bead = rf.bead_from_folder(part) or bead
+        bead = bead or rf.bead_from_filename(name)
+        companions = {}
+        for key, suffix in (("voltage", "_Voltage.dat"), ("params", "_params.dat")):
+            cand = path.with_name(stem + suffix)
+            companions[key] = (cand.relative_to(raw_dir).as_posix() if cand.is_file() else None)
+        params = rf.read_params(raw_dir / companions["params"]) if companions["params"] else None
+        det = rf.detect_run_type(stem, params)
+        flags = list(det.reasons)
+        if companions["voltage"] is None:
+            flags.append("no _Voltage.dat (per-sample power) next to this run")
+        suggested = det.suggested_type
+        tether = None if suggested == "calibration" else rf.tether_from_stem(stem)
+        if bead is None:
+            flags.append("bead could not be read from the folder or file name")
+        if suggested != "calibration" and tether is None:
+            flags.append("tether could not be read from the file name (expected tether<N>_...)")
+        item_id = f"{bead or 'Bead_?'}/{stem}"
+        if item_id in used_ids:
+            item_id = f"{bead or 'Bead_?'}/{stem}@{parent_rel}"
+        used_ids.add(item_id)
+        files = {"dat": rel, **{k: v for k, v in companions.items() if v}}
+        items.append({
+            "id": item_id,
+            "kind": "calibration" if suggested == "calibration" else "run",
+            "bead": bead,
+            "tether": tether or "",
+            "run": stem,
+            "files": files,
+            "file_info": {},
+            "status": "pending",
+            "suggested_type": suggested,
+            "type_uncertain": bool(det.uncertain or suggested is None),
+            "run_type": None,
+            "type_source": None,
+            "commanded_rate": det.commanded_rate,
+            "hold": det.hold,
+            "params": params.as_dict() if params else None,
+            "flags": flags,
+            "summary": None,
+            "payload": None,
+            "committed": None,
+            "reason": "",
+        })
+    return items, notes
+
+
+class StagingImport:
+    """One staging import on disk. All methods save after every change, so an interrupted session loses nothing."""
+
+    def __init__(self, db: Database, import_id: str):
+        self.db = db
+        self.import_id = import_id
+        self.dir = staging_root(db) / import_id
+        path = self.dir / "staging.json"
+        if not path.is_file():
+            raise KeyError(f"No staging import {import_id!r} in this database.")
+        self.data: dict[str, Any] = json.loads(path.read_text())
+        self._legacy: LegacySource | None = None
+
+    # ------------------------------------------------------------------ create
+    @classmethod
+    def scan(cls, db: Database, raw_dir: str | Path, session: str, *, import_id: str | None = None, notes: str = "",
+             legacy_root: str | Path | None = None, legacy_cal_csv: str | Path | None = None,
+             legacy_session_value: str | None = None) -> "StagingImport":
+        """List what is in ``raw_dir`` as pending items. The master store is not changed."""
+        _check_label(session)
+        raw_dir = Path(raw_dir)
+        if not raw_dir.is_dir():
+            raise FileNotFoundError(f"Raw folder {str(raw_dir)!r} does not exist.")
+        import_id = import_id or f"imp-{_now()[:19].replace(':', '').replace('-', '').replace('T', '-')}-{secrets.token_hex(2)}"
+        if not _IMPORT_ID_RE.match(import_id):
+            raise StagingError(f"Invalid import id {import_id!r}.")
+        sdir = staging_root(db) / import_id
+        if sdir.exists():
+            raise FileExistsError(f"Staging import {import_id!r} already exists.")
+        items, notes_files = _discover(raw_dir)
+        for it in items:
+            for key, rel in it["files"].items():
+                full = raw_dir / rel
+                it["file_info"][rel] = {"size_bytes": full.stat().st_size, "sha256": sha256_file(full)}
+        legacy = None
+        if legacy_root is not None:
+            legacy = {"root": str(Path(legacy_root).resolve()),
+                      "cal_csv": str(Path(legacy_cal_csv).resolve()) if legacy_cal_csv else None,
+                      "session_value": legacy_session_value or session}
+            src = LegacySource(Path(legacy["root"]), legacy["session_value"], Path(legacy["cal_csv"]) if legacy["cal_csv"] else None)
+            legacy["resolved"] = src.describe()
+        sdir.mkdir(parents=True)
+        data = {"staging_schema": STAGING_SCHEMA, "import_id": import_id, "created": _now(), "session": session,
+                "raw_dir": str(raw_dir.resolve()), "notes": notes, "notes_files": notes_files, "legacy": legacy,
+                "items": items, "history": [{"time": _now(), "item": None, "event": "scan",
+                                             "detail": f"{len(items)} items found, {len(notes_files)} note files"}]}
+        _atomic_write_json(sdir / "staging.json", data)
+        return cls(db, import_id)
+
+    # ------------------------------------------------------------------ access
+    @property
+    def session_label(self) -> str:
+        return self.data["session"]
+
+    @property
+    def raw_dir(self) -> Path:
+        return Path(self.data["raw_dir"])
+
+    def _save(self) -> None:
+        _atomic_write_json(self.dir / "staging.json", self.data)
+
+    def _log(self, item_id: str | None, event: str, detail: str = "", **extra: Any) -> None:
+        self.data["history"].append({"time": _now(), "item": item_id, "event": event, "detail": detail, **extra})
+
+    def items(self, status: str | None = None) -> list[dict[str, Any]]:
+        if status is not None and status not in STATUSES:
+            raise StagingError(f"Unknown status {status!r}. Use one of {STATUSES}.")
+        return [dict(i) for i in self.data["items"] if status is None or i["status"] == status]
+
+    def item(self, item_id: str) -> dict[str, Any]:
+        return self._item(item_id)
+
+    def _item(self, item_id: str) -> dict[str, Any]:
+        for it in self.data["items"]:
+            if it["id"] == item_id:
+                return it
+        raise KeyError(f"No item {item_id!r} in staging import {self.import_id!r}.")
+
+    def history(self, item_id: str | None = None) -> list[dict[str, Any]]:
+        return [dict(h) for h in self.data["history"] if item_id is None or h["item"] == item_id]
+
+    def counts(self) -> dict[str, int]:
+        c = {s: 0 for s in STATUSES}
+        for it in self.data["items"]:
+            c[it["status"]] += 1
+        return c
+
+    def _legacy_source(self) -> LegacySource | None:
+        if self.data.get("legacy") is None:
+            return None
+        if self._legacy is None:
+            lg = self.data["legacy"]
+            self._legacy = LegacySource(Path(lg["root"]), lg["session_value"], Path(lg["cal_csv"]) if lg["cal_csv"] else None)
+        return self._legacy
+
+    def _effective_type(self, it: dict[str, Any]) -> str | None:
+        return it["run_type"] or (None if it["type_uncertain"] else it["suggested_type"])
+
+    def _set_status(self, it: dict[str, Any], status: str, event: str, detail: str = "") -> None:
+        old = it["status"]
+        it["status"] = status
+        self._log(it["id"], event, detail, **{"from": old, "to": status})
+
+    def _guard_not_committed(self, it: dict[str, Any]) -> None:
+        if it["committed"]:
+            raise StagingError(f"{it['id']!r} was already committed in {it['committed']['version'] or 'the store'}. "
+                               "Use edits or a new processing version to change committed data.")
+
+    # ------------------------------------------------------------------ verify
+    def changed_files(self, item_id: str) -> list[str]:
+        """Raw files of this item whose size or SHA-256 no longer matches the scan (or that are missing)."""
+        it = self._item(item_id)
+        bad = []
+        for rel, info in it["file_info"].items():
+            full = self.raw_dir / rel
+            if not full.is_file() or full.stat().st_size != info["size_bytes"] or sha256_file(full) != info["sha256"]:
+                bad.append(rel)
+        return bad
+
+    # ------------------------------------------------------------------ actions
+    def preview(self, item_id: str) -> dict[str, Any]:
+        """Show what is known about an item. A pending item becomes ``viewed``. Raw files are only read."""
+        it = self._item(item_id)
+        it["summary"] = {"dat": rf.dat_summary(self.raw_dir / it["files"]["dat"])}
+        if "voltage" in it["files"]:
+            it["summary"]["voltage"] = rf.voltage_summary(self.raw_dir / it["files"]["voltage"])
+        changed = self.changed_files(item_id)
+        it["flags"] = [f for f in it["flags"] if not f.startswith("raw file changed since scan")]
+        if changed:
+            it["flags"].append(f"raw file changed since scan: {', '.join(changed)}")
+        lg = self._legacy_source()
+        if lg is not None and it["bead"]:
+            it["summary"]["legacy_outputs_found"] = (
+                lg.run_available(it["bead"], it["run"]) if it["kind"] == "run"
+                else bool(lg.cal_csv and lg.cal_payload(it["bead"], self.session_label) is not None))
+        if it["status"] == "pending":
+            self._set_status(it, "viewed", "preview")
+        else:
+            self._log(it["id"], "preview")
+        self._save()
+        return json.loads(json.dumps(it, default=str))
+
+    def process(self, item_id: str) -> dict[str, Any]:
+        """Prepare the proposed data for an item and mark it ``processed``.
+
+        For a legacy import this builds the proposed tables from the earlier analysis outputs and keeps them in the
+        staging folder. For plain raw items the checks above are repeated and nothing else is derived yet (calibration
+        and rupture processing are separate later releases). Nothing is written to the store.
+        """
+        it = self._item(item_id)
+        self._guard_not_committed(it)
+        changed = self.changed_files(item_id)
+        if changed:
+            raise StagedFileChanged(f"Raw file(s) changed since the scan: {', '.join(changed)}. Scan again.")
+        if it["summary"] is None:
+            it["summary"] = {"dat": rf.dat_summary(self.raw_dir / it["files"]["dat"])}
+        lg = self._legacy_source()
+        payload: dict[str, Any] = {"kind": "none"}
+        if lg is not None and it["bead"]:
+            payload = self._build_legacy_payload(it, lg)
+        it["payload"] = payload
+        if it["status"] == "approved":  # re-processing refreshes the proposal and keeps the approval
+            self._log(it["id"], "process", payload.get("detail", ""))
+        else:
+            self._set_status(it, "processed", "process", payload.get("detail", ""))
+        self._save()
+        return json.loads(json.dumps(it, default=str))
+
+    def _build_legacy_payload(self, it: dict[str, Any], lg: LegacySource) -> dict[str, Any]:
+        pdir = self.dir / "payloads" / _slug(it["id"])
+        if pdir.exists():
+            shutil.rmtree(pdir)
+        lg.sources_used.clear()
+        etype = self._effective_type(it)
+        if etype == "calibration":
+            cal = lg.cal_payload(it["bead"], self.session_label)
+            if cal is None:
+                return {"kind": "none", "detail": "the old analysis has no calibration row for this bead"}
+            pdir.mkdir(parents=True)
+            write_parquet(cal, pdir / "calibration.parquet")
+            flag = str(cal["cal_flag"].iloc[0])
+            return {"kind": "legacy_calibration", "dir": str(pdir.relative_to(self.dir)), "cal_flag": flag,
+                    "sources": dict(lg.sources_used), "detail": f"calibration row found (cal_flag={flag!r})"}
+        if etype is None:
+            return {"kind": "none", "detail": "run type not decided yet"}
+        res = lg.run_payload(it["bead"], it["tether"], it["run"], self.session_label)
+        if res is None:
+            return {"kind": "none", "detail": "the old analysis has no outputs for this run; it will be imported as a raw reference only"}
+        pdir.mkdir(parents=True)
+        counts = {}
+        for key, df in res.items():
+            if df is not None:
+                write_parquet(df, pdir / f"{key}.parquet")
+                counts[key] = int(len(df))
+        return {"kind": "legacy_run", "dir": str(pdir.relative_to(self.dir)), "rows": counts,
+                "sources": dict(lg.sources_used), "detail": f"rows found: {counts}"}
+
+    def label_run_type(self, item_id: str, run_type: str, *, commanded_rate: float | None = None) -> dict[str, Any]:
+        """Set the run type by hand. This is required before approving an item whose type is uncertain."""
+        if run_type not in rf.RUN_TYPES:
+            raise StagingError(f"Unknown run type {run_type!r}. Use one of {rf.RUN_TYPES}.")
+        it = self._item(item_id)
+        self._guard_not_committed(it)
+        it["run_type"], it["type_source"] = run_type, "manual"
+        it["kind"] = "calibration" if run_type == "calibration" else "run"
+        if run_type == "dynamic":
+            if commanded_rate is not None:
+                it["commanded_rate"] = float(commanded_rate)
+            elif it["commanded_rate"] is None:
+                raise StagingError("A dynamic run needs a commanded rate (params did not give one); pass commanded_rate.")
+        else:
+            it["commanded_rate"] = None
+        if it["status"] == "approved":  # a changed label has to be approved again
+            self._set_status(it, "viewed", "label", f"run_type={run_type}; approval withdrawn")
+        else:
+            self._log(it["id"], "label", f"run_type={run_type}")
+        if it["payload"]:
+            it["payload"] = None
+        if it["kind"] == "run" and not it["tether"]:
+            it["tether"] = ""
+        self._save()
+        return dict(it)
+
+    def label_keys(self, item_id: str, *, bead: str | None = None, tether: str | None = None) -> dict[str, Any]:
+        """Set the bead and tether by hand when they could not be read from the names."""
+        it = self._item(item_id)
+        self._guard_not_committed(it)
+        if bead is not None:
+            if not rf.bead_from_folder(bead):
+                raise StagingError("bead must look like Bead_<N>.")
+            it["bead"] = rf.bead_from_folder(bead)
+        if tether is not None:
+            if not re.match(r"^tether\d+$", tether):
+                raise StagingError("tether must look like tether<N>.")
+            it["tether"] = tether
+        it["flags"] = [f for f in it["flags"] if not (it["bead"] and f.startswith("bead could not")) and
+                       not (it["tether"] and f.startswith("tether could not"))]
+        if it["status"] == "approved":
+            self._set_status(it, "viewed", "label", "keys changed; approval withdrawn")
+        else:
+            self._log(it["id"], "label", f"bead={it['bead']} tether={it['tether']}")
+        self._save()
+        return dict(it)
+
+    def approve(self, item_id: str) -> dict[str, Any]:
+        """Mark an item as approved for the next commit. The item must have been viewed, and uncertain types need a label."""
+        it = self._item(item_id)
+        self._guard_not_committed(it)
+        if it["status"] == "pending":
+            raise StagingError(f"{item_id!r} has not been viewed yet. Preview it before approving.")
+        etype = self._effective_type(it)
+        if etype is None:
+            raise StagingError(
+                f"{item_id!r} has an uncertain run type ({'; '.join(it['flags']) or 'no evidence'}). "
+                f"Label it by hand first, with one of {rf.RUN_TYPES}.")
+        if not it["bead"]:
+            raise StagingError(f"{item_id!r} has no bead. Set it with label_keys first.")
+        if it["kind"] == "run" and not it["tether"]:
+            raise StagingError(f"{item_id!r} has no tether. Set it with label_keys first.")
+        if etype == "dynamic" and it["commanded_rate"] is None:
+            raise StagingError(f"{item_id!r} is dynamic but has no commanded rate.")
+        changed = self.changed_files(item_id)
+        if changed:
+            raise StagedFileChanged(f"Raw file(s) changed since the scan: {', '.join(changed)}. Scan again before approving.")
+        it["run_type"] = it["run_type"] or etype
+        it["type_source"] = it["type_source"] or "params"
+        it["reason"] = ""
+        self._set_status(it, "approved", "approve", f"run_type={it['run_type']} ({it['type_source']})")
+        self._save()
+        return dict(it)
+
+    def _decline(self, item_id: str, status: str, event: str, reason: str) -> dict[str, Any]:
+        if not (reason or "").strip():
+            raise StagingError(f"A reason is required to {event} an item.")
+        it = self._item(item_id)
+        self._guard_not_committed(it)
+        it["reason"] = reason.strip()
+        self._set_status(it, status, event, reason.strip())
+        self._save()
+        return dict(it)
+
+    def reject(self, item_id: str, reason: str) -> dict[str, Any]:
+        """Reject an item (bad data). It stays in the list and can be reviewed and approved later."""
+        return self._decline(item_id, "rejected", "reject", reason)
+
+    def skip(self, item_id: str, reason: str) -> dict[str, Any]:
+        """Skip an item for now. It stays in the list and can be reviewed and approved later."""
+        return self._decline(item_id, "skipped", "skip", reason)
+
+    # ------------------------------------------------------------------ commit
+    def commit(self, item_ids: Sequence[str] | None = None, *, notes: str = "") -> dict[str, Any]:
+        """Write approved items to the store. Raw files are referenced by path with SHA-256, never copied.
+
+        ``item_ids`` selects a subset of the approved items, and by default every approved, uncommitted item goes in.
+        Everything is checked before the first write. Earlier sessions' data and earlier versions are not changed.
+        """
+        chosen = [it for it in self.data["items"]
+                  if (it["id"] in item_ids if item_ids is not None else (it["status"] == "approved" and not it["committed"]))]
+        if item_ids is not None:
+            missing = set(item_ids) - {i["id"] for i in chosen}
+            if missing:
+                raise KeyError(f"No such item(s): {sorted(missing)}")
+        for it in chosen:
+            if it["status"] != "approved":
+                raise StagingError(f"{it['id']!r} is {it['status']}, not approved. Only approved items are committed.")
+            self._guard_not_committed(it)
+        if not chosen:
+            raise StagingError("Nothing to commit: there are no approved, uncommitted items.")
+        for it in chosen:
+            changed = self.changed_files(it["id"])
+            if changed:
+                raise StagedFileChanged(f"{it['id']!r}: raw file(s) changed since the scan: {', '.join(changed)}.")
+        label = self.session_label
+        for it in chosen:
+            if it["payload"] is None:  # build the proposed legacy tables now if the item was approved without a process step
+                lg = self._legacy_source()
+                it["payload"] = self._build_legacy_payload(it, lg) if lg is not None and it["bead"] else {"kind": "none"}
+        exists = label in self.db.list_sessions()
+        sess: Session | None = self.db.session(label) if exists else None
+        if sess is not None and Path(sess.raw_root).resolve() != self.raw_dir.resolve():
+            raise StagingError(
+                f"Session {label!r} already references raw root {str(sess.raw_root)!r}, but this import scanned "
+                f"{str(self.raw_dir)!r}. Remap the session's raw root first, or scan the same folder.")
+        inv_old = sess.read_inventory() if sess is not None else None
+        cal_old = sess.read_calibration() if sess is not None else None
+        rows, cal_rows = [], []
+        for it in chosen:
+            tether = "" if it["kind"] == "calibration" else it["tether"]
+            run = it["run"]
+            key = (it["kind"], it["bead"], tether, run)
+            if inv_old is not None and ((inv_old["kind"] == key[0]) & (inv_old["bead"] == key[1]) &
+                                        (inv_old["tether"] == key[2]) & (inv_old["run"] == key[3])).any():
+                raise StagingError(f"{it['id']!r} is already in session {label!r}.")
+            if it["kind"] == "calibration" and it["payload"]["kind"] == "legacy_calibration":
+                if cal_old is not None and (cal_old["bead"] == it["bead"]).any():
+                    raise StagingError(f"A calibration for {it['bead']} is already recorded in session {label!r}.")
+                cal_rows.append(read_parquet(self.dir / it["payload"]["dir"] / "calibration.parquet"))
+            flags = list(it["flags"])
+            rows.append({
+                "kind": it["kind"], "bead": it["bead"], "tether": tether, "run": run, "run_type": it["run_type"],
+                "commanded_rate": it["commanded_rate"] if it["commanded_rate"] is not None else float("nan"),
+                "dat_rel": it["files"]["dat"], "voltage_rel": it["files"].get("voltage"),
+                "params_rel": it["files"].get("params"),
+                "mode_code": (it["params"] or {}).get("mode_code") if it["params"] else None,
+                "flags": "; ".join(flags), "import_id": self.import_id, "committed": _now()})
+        run_items = [it for it in chosen if it["payload"]["kind"] == "legacy_run"]
+        rel_files = sorted({rel for it in chosen for rel in it["files"].values()})
+        # ---- writes
+        if sess is None:
+            sess = self.db.add_session(label, self.raw_dir, notes=self.data.get("notes", ""), files=rel_files)
+        else:
+            sess.add_raw_files(rel_files)
+        version = None
+        if run_items:
+            version = self._write_version(sess, run_items, notes)
+        if cal_rows:
+            sess.append_calibration(pd.concat(cal_rows, ignore_index=True))
+        inv = pd.DataFrame(rows)
+        inv["mode_code"] = pd.array(inv["mode_code"], dtype="Int64")
+        sess.append_inventory(inv)
+        for it in chosen:
+            it["committed"] = {"time": _now(), "version": version if it in run_items else None, "session": label}
+            self._log(it["id"], "commit", f"session={label} version={version}")
+        self._save()
+        return {"session": label, "committed": [i["id"] for i in chosen], "version": version,
+                "n_calibrations": len(cal_rows), "n_raw_files": len(rel_files)}
+
+    def _write_version(self, sess: Session, run_items: list[dict[str, Any]], notes: str) -> str:
+        cycles, metas, tables = [], [], {}
+        prev = sess.active_version()
+        if prev is not None:  # a new version carries forward everything already in the active one
+            info = sess.processing_info(prev)
+            for t in info["tables"]:
+                df = sess.read_table(t["name"], prev)
+                if t["name"] == "cycles":
+                    cycles.append(df)
+                elif t["name"] == "runs_meta":
+                    metas.append(df)
+                else:
+                    tables[t["name"]] = df
+        sources: dict[str, str] = {}
+        for it in run_items:
+            pdir = self.dir / it["payload"]["dir"]
+            sources.update(it["payload"].get("sources", {}))
+            if (pdir / "fe.parquet").is_file():
+                tables[f"fe/{it['bead']}_{it['run']}"] = read_parquet(pdir / "fe.parquet")
+            if (pdir / "cycles.parquet").is_file():
+                cycles.append(read_parquet(pdir / "cycles.parquet"))
+            if (pdir / "meta.parquet").is_file():
+                metas.append(read_parquet(pdir / "meta.parquet"))
+        if cycles:
+            tables["cycles"] = pd.concat(cycles, ignore_index=True)
+        if metas:
+            tables["runs_meta"] = pd.concat(metas, ignore_index=True)
+        params = {
+            "source": "legacy_import", "recomputed": False, "import_id": self.import_id,
+            "legacy_root": self.data["legacy"]["root"], "carried_forward_from": prev,
+            "runs_added": [i["id"] for i in run_items], "source_sha256": sources,
+            "note": "Tables were read from the earlier script-based analysis and not recomputed.",
+        }
+        return sess.new_processing_version(params, tables, notes=notes or f"import {self.import_id}")
