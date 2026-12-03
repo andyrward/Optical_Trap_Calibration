@@ -78,6 +78,6 @@ v = s.new_processing_version({"det_drop_pn": 1.5}, {"cycles": cycles_dataframe})
 s.add_edit("exclude_cycle", "bead stuck to surface", bead="Bead_2", tether="tether1", run="tether1_ppt_100", cycle=3)
 ```
 
-## CI workflow (needs one manual step)
+## CI workflow
 
-The test workflow is included as `docs/gui/tests.yml.proposed`, not under `.github/workflows/`. The token used to push this branch cannot create or change workflow files (GitHub requires the `workflow` scope for that). To turn it on, move the file to `.github/workflows/tests.yml` (for example `git mv docs/gui/tests.yml.proposed .github/workflows/tests.yml`) with an account that can push workflow files. It runs `pip install -e ".[test,web]"` and `python -m pytest -q` on every pull request and on pushes to `main`, and leaves the existing build-executables workflow alone.
+The test workflow is `.github/workflows/tests.yml`. It runs `pip install -e ".[test,web]"` and `python -m pytest -q` on every pull request and on pushes to `main`, and leaves the existing build-executables workflow alone.
