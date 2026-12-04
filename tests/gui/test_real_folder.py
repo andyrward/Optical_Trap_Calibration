@@ -147,6 +147,45 @@ def _csv(df, **kw):
     return buf.getvalue().encode()
 
 
+# ---------------------------------------------------------------- constant-force lifetime policy (PR 5)
+# The one intended change from the stored 9NT outputs: the 11/19 hold that survived (Bead_3 tether2_ppt_constant_5pN
+# cycle 0) no longer has a lifetime. The script stored its hold duration as a censored lifetime; under the PR 5 policy
+# its lifetime_s is empty and the run summary no longer lists it as "5.004+". Every other byte must match.
+SURVIVED = ("Bead_3", "tether2_ppt_constant_5pN", "0")
+
+
+def _cell_diffs(new: bytes, stored: bytes, key: tuple[str, ...]) -> list[tuple[tuple[str, ...], str, str, str]]:
+    """Every cell that differs between two CSV files with the same header and row order: (row key, column, stored, new)."""
+    import csv
+
+    a = list(csv.reader(io.StringIO(stored.decode())))
+    b = list(csv.reader(io.StringIO(new.decode())))
+    assert a[0] == b[0], "headers differ"
+    assert len(a) == len(b), "row counts differ"
+    ki = [a[0].index(k) for k in key]
+    out = []
+    for ra, rb in zip(a[1:], b[1:]):
+        assert len(ra) == len(rb)
+        assert [ra[i] for i in ki] == [rb[i] for i in ki], "row order differs"
+        out += [(tuple(ra[i] for i in ki), col, x, y) for col, x, y in zip(a[0], ra, rb) if x != y]
+    return out
+
+
+def _assert_only_survived_lifetime_cleared(new: bytes, stored: bytes, session: str, rounded_old: str | None = None):
+    diffs = _cell_diffs(new, stored, ("bead", "run", "cycle"))
+    if session != "2026-11-19":
+        assert diffs == []
+        return
+    assert len(diffs) == 1, diffs
+    (k, col, old, new_v), = diffs
+    assert (k, col, new_v) == (SURVIVED, "lifetime_s", "")
+    src = pd.read_csv(io.BytesIO(stored), low_memory=False)
+    row = src[(src.bead == SURVIVED[0]) & (src.run == SURVIVED[1]) & (src.cycle == int(SURVIVED[2]))].iloc[0]
+    assert float(old) == row.hold_duration_s and row.event == False and row.censored == True  # noqa: E712
+    if rounded_old is not None:
+        assert old == rounded_old
+
+
 @pytest.mark.parametrize("session", ["2026-11-19", "2026-12-02"])
 def test_real_processing_reproduces_rounded_tables_exactly(processed, session):
     """Runs on every Python: the rounded tables (``%.4g``) and the row counts match the stored 9NT outputs byte for byte."""
@@ -154,8 +193,14 @@ def test_real_processing_reproduces_rounded_tables_exactly(processed, session):
     sess, _, _ = out[session]
     stored = _processing_cases()[session]["stored"] / "results"
     cycles = sess.read_table("cycles")
-    assert _csv(sess.read_table("rupture_table"), float_format="%.4g") == (stored / "rupture_table_9NT.csv").read_bytes()
-    assert _csv(sess.read_table("run_summary"), float_format="%.4g") == (stored / "rupture_summary_by_run_9NT.csv").read_bytes()
+    _assert_only_survived_lifetime_cleared(_csv(sess.read_table("rupture_table"), float_format="%.4g"),
+                                           (stored / "rupture_table_9NT.csv").read_bytes(), session, rounded_old="5.004")
+    sdiff = _cell_diffs(_csv(sess.read_table("run_summary"), float_format="%.4g"),
+                        (stored / "rupture_summary_by_run_9NT.csv").read_bytes(), ("bead", "run"))
+    if session == "2026-11-19":
+        assert sdiff == [(SURVIVED[:2], "lifetimes_s", "5.004+, 4.233", "4.233")]
+    else:
+        assert sdiff == []
     if session == "2026-11-19":
         assert len(cycles) == 143 and (cycles.experiment_type == "dynamic").sum() == 113
         assert set(cycles.loc[cycles.cal_flag.fillna("") != "", "bead"]) == {"Bead_2"}
@@ -179,8 +224,12 @@ def test_real_processing_reproduces_full_precision_cycles_exactly(processed, ses
     sess, _, _ = out[session]
     stored = _processing_cases()[session]["stored"] / "results"
     cycles = sess.read_table("cycles")
-    assert _csv(cycles) == (stored / "_all_cycles_raw.csv").read_bytes()
+    _assert_only_survived_lifetime_cleared(_csv(cycles), (stored / "_all_cycles_raw.csv").read_bytes(), session)
     src = pd.read_csv(stored / "_all_cycles_raw.csv", low_memory=False)
+    if session == "2026-11-19":
+        m = (src.bead == SURVIVED[0]) & (src.run == SURVIVED[1]) & (src.cycle == int(SURVIVED[2]))
+        assert m.sum() == 1
+        src.loc[m, "lifetime_s"] = float("nan")
     assert pd.read_csv(io.BytesIO(_csv(cycles)), low_memory=False).equals(src)
 
 
@@ -206,7 +255,8 @@ def test_real_processing_matches_original_script_run_on_this_machine(processed, 
     _, out = processed
     sess, imp, done = out[session]
     dest = original_runs[session]
-    assert _csv(sess.read_table("cycles")) == (dest / "results" / "_all_cycles_raw.csv").read_bytes()
+    _assert_only_survived_lifetime_cleared(_csv(sess.read_table("cycles")), (dest / "results" / "_all_cycles_raw.csv").read_bytes(),
+                                           session)
     for it in done:
         name = f"{it['bead']}_{it['run']}"
         assert _csv(sess.read_table(f"fe/{name}"), float_format="%.5g") == gzip.open(dest / "fe_data" / f"{name}_fe.csv.gz").read(), name
@@ -244,3 +294,35 @@ def test_real_processing_keeps_the_two_bead_2_sessions_apart(processed):
     b19 = out["2026-11-19"][0].read_table("cycles").query("bead == 'Bead_2'")
     b12 = out["2026-12-02"][0].read_table("cycles").query("bead == 'Bead_2'")
     assert set(b19.k_per_mw) != set(b12.k_per_mw)  # each session used its own Bead_2 calibration
+
+
+@pytest.mark.parametrize("session", ["2026-11-19", "2026-12-02"])
+def test_real_constant_lifetime_table(processed, session):
+    """Ruptured holds only, with the stored lifetimes and hold mean forces exactly; survived, already-open and
+    before-hold-start rows are left out. Runs on every Python (these values do not go through numpy.polyfit)."""
+    _, out = processed
+    sess, _, _ = out[session]
+    lt = sess.read_table("constant_lifetimes")
+    info = sess.processing_info(sess.active_version())
+    assert info["parameters"]["lifetime_policy"]["version"] == 1
+    src = pd.read_csv(_processing_cases()[session]["stored"] / "results" / "_all_cycles_raw.csv", low_memory=False)
+    c = src[src.experiment_type == "constant"]
+    if session == "2026-12-02":
+        assert len(c) == 0 and len(lt) == 0
+        return
+    exp = c[(c.event == True) & c.lifetime_s.notna()].reset_index(drop=True)  # noqa: E712
+    assert len(c) == 30 and len(exp) == 19 and len(lt) == 19
+    assert list(zip(lt.bead, lt.run, lt.cycle)) == list(zip(exp.bead, exp.run, exp.cycle))
+    for col in ("hold_start_s", "hold_duration_s", "event_time_s", "lifetime_s", "hold_mean_force_pn",
+                "hold_force_after_event_pn", "rupture_force_pn"):
+        assert lt[col].astype(float).equals(exp[col].astype(float)), col
+    assert (lt.lifetime_s > 0).all()
+    keys = set(zip(lt.run, lt.cycle))
+    assert (SURVIVED[1], 0) not in keys
+    left_out = c[~c.set_index(["run", "cycle"]).index.isin(list(keys))]
+    assert len(left_out) == 11
+    assert int(left_out.already_open.sum()) == 8
+    assert int(left_out.event_minus_hold_start_s.notna().sum()) == 2
+    cyc = sess.read_table("cycles")
+    sv = cyc[(cyc.run == SURVIVED[1]) & (cyc.cycle == 0)].iloc[0]
+    assert pd.isna(sv.lifetime_s) and sv.censored == True and not sv.event  # noqa: E712

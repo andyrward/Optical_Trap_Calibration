@@ -77,7 +77,10 @@ def test_commit_writes_version_with_settings_and_calibration(db, raw):
     assert prm["calibration"]["Bead_2"]["cal_version"] == "v001" and prm["settings"]["det_drop_pn"] == 1.5
     assert sorted(prm["runs_added"]) == [DYN, TF] and len(prm["source_sha256"]) == 6
     names = {t["name"] for t in info["tables"]}
-    assert names == {"cycles", "runs_meta", "rupture_table", "run_summary", "fe/Bead_2_tether1_ppt_1000", "fe/Bead_2_tether1_target"}
+    assert names == {"cycles", "runs_meta", "rupture_table", "run_summary", "constant_lifetimes",
+                     "fe/Bead_2_tether1_ppt_1000", "fe/Bead_2_tether1_target"}
+    assert len(s.read_table("constant_lifetimes")) == 0  # no constant-force run in this commit
+    assert prm["lifetime_policy"]["lifetime"].startswith("event time minus hold start")
     fe = s.read_table("fe/Bead_2_tether1_ppt_1000")
     assert len(fe) == 4 * (1500 + 200 + 300 + 1400 + 400 + 300) + 1500  # every raw frame of the synthetic run
     assert (fe["session"] == S1).all() and (fe["cal_flag"] == "").all()
@@ -175,6 +178,32 @@ def test_constant_run_records_template_runs(db, raw):
     imp.commit()
     prm = db.session(S1).processing_info()["parameters"]
     assert prm["template_runs"] == {CONST: [DYN]}
+
+
+def test_constant_lifetimes_table_is_versioned_and_rebuilt(db, raw):
+    """Ruptured holds only; carried forward by rebuilding from the full cycle table when another run is added."""
+    calibrated_session(db, raw)
+    stage(db, raw, items=(CONST,)).commit()
+    s = db.session(S1)
+    lt = s.read_table("constant_lifetimes")
+    assert list(lt["cycle"]) == [0] and list(lt.columns)[:5] == ["session", "bead", "tether", "run", "cycle"]
+    assert lt.loc[0, "lifetime_s"] == pytest.approx(0.8, abs=0.01)
+    cyc = s.read_table("cycles")
+    assert pd.isna(cyc.loc[cyc.cycle == 1, "lifetime_s"]).all() and cyc.loc[cyc.cycle == 1, "censored"].tolist() == [True]
+    stage(db, raw, import_id="p2", items=(DYN,)).commit()
+    assert s.active_version() == "v002"
+    assert s.read_table("constant_lifetimes").equals(lt)
+    assert set(s.read_table("rupture_table")["run"]) == {"tether1_ppt_1000", "tether1_ppt_constant_8pN"}
+    assert s.read_table("constant_lifetimes", "v001").equals(lt)
+
+
+def test_cli_writes_constant_lifetimes(db, raw, tmp_path, capsys):
+    calibrated_session(db, raw)
+    stage(db, raw, items=(CONST,)).commit()
+    out_csv = tmp_path / "lt.csv"
+    assert cli.main(["--db", str(db.root), "cycles", "--session", S1, "--table", "constant_lifetimes", "--out", str(out_csv)]) == 0
+    back = pd.read_csv(out_csv)
+    assert list(back["cycle"]) == [0] and back.loc[0, "run"] == "tether1_ppt_constant_8pN"
 
 
 def test_approve_requires_a_preview_even_after_process(db, raw):
