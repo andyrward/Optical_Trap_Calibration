@@ -62,6 +62,18 @@ def fe_trace(fe: pd.DataFrame, *, cycle: int | None = None, t0: float | None = N
     return out
 
 
+def _flag(v: Any) -> bool:
+    """True only for a real true value (bool, numpy bool, 1, or the text "true"/"1" from a CSV); missing values (None,
+    NaN, NA) and "False" are false."""
+    if isinstance(v, (bool, np.bool_)):
+        return bool(v)
+    if isinstance(v, str):
+        return v.strip().lower() in ("true", "1")
+    if isinstance(v, (int, np.integer)):
+        return int(v) == 1
+    return False
+
+
 def cycle_marks(fe: pd.DataFrame, row: Mapping[str, Any], settings: Mapping[str, Any] | None) -> dict[str, Any]:
     """Times to mark for one cycle: search window, top-hold end, hold start, event, and (when the version's settings
     are known and the cycle has an event) the rupture-force and loading-rate windows with the fitted line."""
@@ -69,9 +81,8 @@ def cycle_marks(fe: pd.DataFrame, row: Mapping[str, Any], settings: Mapping[str,
     marks: dict[str, Any] = {k: g(k) for k in ("search_t0_s", "search_t1_s", "top_hold_end_s", "hold_start_s",
                                               "event_time_s", "rupture_force_pn", "loading_rate_pn_s", "lr_r2",
                                               "lr_window_ms", "lifetime_s")}
-    ev = row.get("event")
-    marks["label"] = ("event" if ev is True or ev == "True" or (isinstance(ev, (bool, np.bool_)) and bool(ev))
-                      else "already_open" if bool(row.get("already_open")) else "no_event")
+    marks["label"] = ("event" if _flag(row.get("event")) else "already_open" if _flag(row.get("already_open"))
+                      else "no_event")
     marks["windows"] = None
     marks["reproduces_stored"] = None
     if settings and marks["label"] == "event" and marks["event_time_s"] is not None and \

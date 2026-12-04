@@ -275,6 +275,17 @@ def test_marks_reproduce_stored_values(v1):
             assert m["label"] != "event" and m["windows"] is None
 
 
+def test_cycle_labels_treat_missing_and_text_false_as_false(v1):
+    fe = v1.read_table(FE_DYN)
+    row = _cyc(v1, "tether1_ppt_1000").iloc[3].to_dict()  # the synthetic no-event cycle
+    assert not row["event"]
+    for v in (np.nan, None, pd.NA, "False", "false", 0):
+        assert tr.cycle_marks(fe, {**row, "already_open": v}, None)["label"] == "no_event", v
+    for v in (True, np.bool_(True), "True", 1):
+        assert tr.cycle_marks(fe, {**row, "already_open": v}, None)["label"] == "already_open", v
+    assert tr.cycle_marks(fe, {**row, "event": "False", "already_open": np.nan}, None)["label"] == "no_event"
+
+
 # ---------------------------------------------------------------- routes
 fastapi = pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
