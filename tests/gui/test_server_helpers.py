@@ -23,6 +23,17 @@ def test_write_db_root_keeps_other_keys_and_creates_no_database(tmp_path, monkey
     assert cfg.INTENDED_DB_PATH.endswith("DNA_Calipers/Reports/OTC_Database")
 
 
+def test_write_db_root_identifies_key_that_cannot_be_serialized(tmp_path):
+    conf = tmp_path / "config.toml"
+    conf.write_text('db_root = "/old"\nunsupported = ["array"]\n')
+    try:
+        cfg.write_db_root(tmp_path / "new", conf)
+    except ValueError as exc:
+        assert "unsupported" in str(exc)
+    else:
+        raise AssertionError("expected unsupported TOML value to raise")
+
+
 def test_raw_trace_keeps_spikes_when_decimating_and_reads_power(tmp_path):
     write_cal(tmp_path / "Bead_2", k=0.01013, fc=60.0, n=8192, seed=10)
     dat = tmp_path / "Bead_2" / "cal100mw.dat"

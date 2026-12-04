@@ -179,11 +179,12 @@ def raw_trace(dat_path: str | Path, voltage_path: str | Path | None = None, *, m
     run's ``_Voltage.dat`` is given, its per-sample trap power (mW). Long traces are decimated to about ``max_points``
     points by keeping each bucket's minimum and maximum track-1 position. Nothing is written."""
     dat_path = Path(dat_path)
-    d = pd.read_csv(dat_path, sep=r"[\t ,]+", header=None, engine="python", dtype=float).to_numpy(float)
-    if d.ndim != 2 or d.shape[1] < 4 or len(d) == 0:
+    d = pd.read_csv(dat_path, sep=r"[\t ,]+", header=None, engine="python", dtype=float,
+                    usecols=[0, 1, 3]).to_numpy(float)
+    if d.ndim != 2 or d.shape[1] < 3 or len(d) == 0:
         raise ValueError(f"{dat_path.name}: expected a time column and edge-tracker columns.")
     t = d[:, 0]
-    x = (d[:, 1] + d[:, 3]) / 2
+    x = (d[:, 1] + d[:, 2]) / 2
     idx = _envelope_index(x, max_points)
     out: dict[str, Any] = {"file": dat_path.name, "n_samples": int(len(t)), "n_points": int(len(idx)),
                            "decimated": bool(len(idx) < len(t)), "time_s": t[idx].tolist(), "track1_nm": x[idx].tolist(),

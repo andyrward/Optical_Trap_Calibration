@@ -287,7 +287,7 @@ def create_app(db_root: str | Path | None = None, *, config_path: str | Path | N
         return _psd(df)
 
     @app.post("/api/imports/{import_id}/commit")
-    def commit(import_id: str, body: dict = Body(default={})):
+    def commit(import_id: str, body: dict = Body(default_factory=dict)):
         imp = StagingImport(state.db(), import_id)
         return _clean(imp.commit((body or {}).get("items") or None, notes=(body or {}).get("notes", "") or ""))
 

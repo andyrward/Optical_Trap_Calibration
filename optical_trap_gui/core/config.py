@@ -57,7 +57,13 @@ def write_db_root(db_root: str | Path, config_path: str | Path | None = None) ->
     cfg[CONFIG_DB_ROOT_KEY] = str(Path(db_root).expanduser())
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text("".join(f"{k} = {_toml_value(v)}\n" for k, v in cfg.items()), encoding="utf-8")
+    lines = []
+    for k, v in cfg.items():
+        try:
+            lines.append(f"{k} = {_toml_value(v)}\n")
+        except ValueError as exc:
+            raise ValueError(f"Cannot serialize config key {k!r}: {exc}") from exc
+    tmp.write_text("".join(lines), encoding="utf-8")
     tmp.replace(p)
     return p
 
