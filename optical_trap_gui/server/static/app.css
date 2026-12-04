@@ -1,0 +1,31 @@
+body { font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; margin: 0; color: #222; background: #fafafa; }
+header { background: #23395b; color: #fff; padding: 10px 18px; display: flex; gap: 24px; align-items: center; flex-wrap: wrap; }
+header h1 { font-size: 18px; margin: 0; }
+nav a { color: #cfe0ff; margin-right: 14px; text-decoration: none; font-weight: 600; }
+nav a.active { color: #fff; border-bottom: 2px solid #fff; }
+.dbline { font-size: 12px; color: #dde6f3; margin-left: auto; }
+main { padding: 12px 18px; }
+footer { font-size: 11px; color: #777; padding: 8px 18px; }
+.panel { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 10px 12px; margin-bottom: 12px; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
+label { font-size: 13px; display: inline-flex; flex-direction: column; gap: 2px; margin-right: 8px; }
+input, select, button { font-size: 13px; padding: 4px 6px; }
+button { cursor: pointer; border: 1px solid #23395b; background: #eef3fb; border-radius: 4px; }
+button:hover { background: #dce7f7; }
+.status { font-size: 13px; min-height: 18px; margin-top: 4px; }
+.status.ok { color: #1e6b33; } .status.err { color: #b03a2e; font-weight: 600; } .status.info { color: #555; }
+.note { font-size: 13px; color: #444; background: #fff8e1; border: 1px solid #f0d98a; padding: 6px 8px; border-radius: 4px; }
+table.items, #sessions-table { border-collapse: collapse; font-size: 12.5px; width: 100%; }
+table.items th, table.items td, #sessions-table th, #sessions-table td { border-bottom: 1px solid #eee; padding: 3px 6px; text-align: left; }
+table.items tr.sel { background: #e3edfb; } table.items tbody tr { cursor: pointer; }
+.st { padding: 1px 6px; border-radius: 8px; font-size: 11.5px; }
+.st-pending { background: #eee; } .st-viewed { background: #e0ecff; } .st-processed { background: #fff0c2; }
+.st-approved { background: #c8ecd0; } .st-rejected { background: #f6c9c4; } .st-skipped { background: #e4e0f0; }
+.flag { color: #b03a2e; font-weight: 600; }
+.counts { font-size: 13px; margin: 6px 0; }
+.split { display: flex; gap: 14px; align-items: flex-start; }
+.split .left { flex: 1 1 45%; min-width: 380px; } .split .right { flex: 1 1 55%; min-width: 420px; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; font-size: 12.5px; margin: 6px 0; }
+.kv b { color: #555; font-weight: 600; }
+.plot { width: 100%; height: 420px; }
+img.fig { max-width: 100%; border: 1px solid #ddd; background: #fff; }

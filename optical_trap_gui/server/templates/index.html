@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Optical trap experiment database</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/{{ plotly_js }}"></script>
+</head>
+<body>
+<header>
+  <h1>Optical trap experiment database</h1>
+  <nav>
+    <a href="#/settings" data-view="settings">Settings</a>
+    <a href="#/import" data-view="import">Import</a>
+    <a href="#/calibration" data-view="calibration">Calibration</a>
+  </nav>
+  <div id="dbline" class="dbline">database: …</div>
+</header>
+<main>
+  <section id="view-settings" class="view" hidden>
+    <h2>Settings</h2>
+    <p class="note" id="suggested"></p>
+    <div class="panel">
+      <label>Database folder (db_root)<input id="dbroot" size="90" placeholder="/path/to/Dropbox/…/DNA_Calipers/Reports/OTC_Database"></label>
+      <div class="row">
+        <button id="save-root">Use and save to config</button>
+        <button id="create-db">Create database here</button>
+      </div>
+      <div class="status" id="settings-status"></div>
+    </div>
+    <h3>Sessions</h3>
+    <div class="panel">
+      <table id="sessions-table"></table>
+      <div class="row">
+        <select id="remap-session"></select>
+        <input id="remap-root" size="70" placeholder="new local raw folder for this session">
+        <button id="remap">Remap raw root (this machine)</button>
+      </div>
+      <div class="status" id="sessions-status"></div>
+    </div>
+  </section>
+
+  <section id="view-import" class="view" hidden>
+    <h2>Import (staging)</h2>
+    <div class="panel">
+      <div class="row">
+        <label>Raw folder<input id="scan-raw" size="60"></label>
+        <label>Session<input id="scan-session" size="12" placeholder="YYYY-MM-DD"></label>
+        <label>Notes<input id="scan-notes" size="24"></label>
+      </div>
+      <details><summary>Legacy conversion (optional)</summary>
+        <label>Legacy outputs folder<input id="scan-legacy" size="60"></label>
+        <label>Legacy calibration CSV<input id="scan-legacy-cal" size="60"></label>
+      </details>
+      <div class="row">
+        <button id="scan">Scan folder (writes only staging)</button>
+        <label>Open import<select id="import-select"></select></label>
+      </div>
+      <div class="status" id="import-status"></div>
+    </div>
+    <div id="import-body" hidden>
+      <div class="counts" id="counts"></div>
+      <div class="split">
+        <div class="left">
+          <table id="items-table" class="items"></table>
+          <div class="row">
+            <button id="commit">Commit approved items</button>
+          </div>
+          <div class="status" id="commit-status"></div>
+        </div>
+        <div class="right" id="item-pane" hidden>
+          <h3 id="item-title"></h3>
+          <div class="kv" id="item-kv"></div>
+          <div class="status" id="item-status"></div>
+          <div class="row">
+            <button id="act-process">Process</button>
+            <button id="act-approve">Approve</button>
+            <input id="act-reason" size="30" placeholder="reason (required to reject or skip)">
+            <button id="act-reject">Reject</button>
+            <button id="act-skip">Skip</button>
+          </div>
+          <details><summary>Label run type / keys</summary>
+            <div class="row">
+              <select id="lab-type">
+                <option value="">run type…</option>
+                <option>calibration</option><option>tether_formation</option><option>oscillator</option><option>puppet</option>
+              </select>
+              <select id="lab-sub"><option value="">subtype…</option><option>dynamic</option><option>constant</option></select>
+              <input id="lab-rate" size="8" placeholder="rate">
+              <button id="act-label-type">Set type</button>
+            </div>
+            <div class="row">
+              <input id="lab-bead" size="10" placeholder="bead"><input id="lab-tether" size="10" placeholder="tether">
+              <button id="act-label-keys">Set keys</button>
+            </div>
+          </details>
+          <div id="trace-plot" class="plot"></div>
+          <div class="status" id="trace-status"></div>
+          <div id="proposal"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-calibration" class="view" hidden>
+    <h2>Calibration (each bead's own calibration only)</h2>
+    <div class="panel">
+      <label>Session<select id="cal-session"></select></label>
+      <table id="cal-table" class="items"></table>
+      <div class="status" id="cal-status"></div>
+    </div>
+    <div id="cal-detail" hidden>
+      <h3 id="cal-title"></h3>
+      <div class="kv" id="cal-kv"></div>
+      <div class="split">
+        <div class="left"><div id="cal-psd" class="plot"></div></div>
+        <div class="right"><img id="cal-fig" alt="PSD-fit figure" class="fig"></div>
+      </div>
+      <h4>Version history</h4>
+      <table id="cal-history" class="items"></table>
+    </div>
+  </section>
+</main>
+<footer>localhost only · single user · code {{ version }} · Plotly.js 2.35.2 (served locally)</footer>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

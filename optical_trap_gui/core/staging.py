@@ -495,6 +495,26 @@ class StagingImport:
         rel = (it.get("payload") or {}).get("figure")
         return self.dir / rel if rel else None
 
+    def raw_trace(self, item_id: str, *, max_points: int = 4000) -> dict[str, Any]:
+        """This item's own raw ``.dat`` (and ``_Voltage.dat``) as decimated plottable series. A file that changed since
+        the scan is refused. The item's status is not changed (``preview`` is what marks it viewed)."""
+        it = self._item(item_id)
+        changed = self.changed_files(item_id)
+        if changed:
+            raise StagedFileChanged(f"Raw file(s) changed since the scan: {', '.join(changed)}. Scan again.")
+        vol = it["files"].get("voltage")
+        out = rf.raw_trace(self.raw_dir / it["files"]["dat"], self.raw_dir / vol if vol else None, max_points=max_points)
+        out["item"] = item_id
+        return out
+
+    def payload_psd(self, item_id: str) -> pd.DataFrame | None:
+        """The PSD arrays written by the last ``process`` of a calibration item (the data behind its figure), or None."""
+        it = self._item(item_id)
+        rel = (it.get("payload") or {}).get("dir")
+        if not rel or not (self.dir / rel / "psd.parquet").is_file():
+            return None
+        return read_parquet(self.dir / rel / "psd.parquet")
+
     def plot(self, item_id: str, out: str | Path | None = None) -> Path:
         """Write the PSD-fit PNG for a calibration item and return its path. The item's status is not changed."""
         it = self._item(item_id)

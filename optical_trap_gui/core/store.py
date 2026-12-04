@@ -636,6 +636,16 @@ class Session:
         rel = rows.iloc[0]["figure_rel"]
         return None if not isinstance(rel, str) or not rel else self.dir / rel
 
+    def calibration_psd(self, bead: str, version: str | None = None) -> pd.DataFrame | None:
+        """The PSD arrays (frequency, averaged PSD, fit, fit window) behind a calibration version's figure, or None."""
+        version = version or self.active_calibration_version(bead)
+        cal = self.read_calibration()
+        rows = cal[(cal["bead"] == bead) & (cal["cal_version"] == version)]
+        if rows.empty or "psd_rel" not in rows.columns:
+            return None
+        rel = rows.iloc[0]["psd_rel"]
+        return None if not isinstance(rel, str) or not rel else read_parquet(self.dir / rel)
+
     def _append_keyed(self, path: Path, df: pd.DataFrame, keys: list[str], what: str) -> int:
         df = df.copy()
         if "session" in df.columns and not (df["session"] == self.label).all():
