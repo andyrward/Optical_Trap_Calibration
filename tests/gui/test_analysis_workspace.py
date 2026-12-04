@@ -114,6 +114,26 @@ def test_dfs_events_rows_match_rupture_table_rows_and_old_tables_are_unchanged(w
     assert {e["group"] for e in ev.to_dict("records")} == {str(g["rate"]) for g in res.dfs["groups"]}
 
 
+def test_malformed_requests_are_refused_with_a_message_not_a_server_error(client, wdb):
+    groups = [g.to_dict() for g in _sel(wdb).rate_groups]
+    for rate in (None, "abc", True, 1.5, [100]):
+        body = {"rate_groups": groups, "by": "bead", "values": ["Bead_2"]}
+        if rate is not None:
+            body["rate"] = rate
+        r = client.post("/api/analysis/split-rate-group", json=body)
+        assert r.status_code == 400 and "whole number" in r.json()["error"], rate
+    r = client.post("/api/analysis/split-rate-group", json={"rate_groups": [{"label": 1}], "rate": 100, "values": ["Bead_2"]})
+    assert r.status_code == 400 and "rate group" in r.json()["error"]
+    full = _sel(wdb).to_dict()
+    for k, v in (("include_cal_flagged", None), ("weighted_fit", "yes"), ("min_n_fit", None), ("bin_width_pn", None),
+                 ("rate_groups", [{"label": 1}])):
+        for route in ("/api/analysis/run", "/api/analysis/results"):
+            r = client.post(route, json={"selection": {**full, k: v}, "name": "x"})
+            assert r.status_code == 400 and r.json()["error"], (k, route)
+    assert client.post("/api/analysis/presets", json={"selection": {**full, "min_n_fit": None}, "name": "x"}).status_code == 400
+    assert client.get("/api/analysis/presets").json() == [] and client.get("/api/analysis/results").json() == []
+
+
 # ---------------------------------------------------------------- rate groups, pooling, flags
 def test_split_route_and_overlap_refused(client, wdb):
     groups = [g.to_dict() for g in _sel(wdb).rate_groups]

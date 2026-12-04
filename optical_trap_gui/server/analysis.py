@@ -38,6 +38,26 @@ def _sessions_arg(body: dict) -> dict[str, str]:
     return {str(k): str(v) for k, v in s.items()}
 
 
+_BOOL_FIELDS = ("include_cal_flagged", "include_qc_flagged", "weighted_fit", "apply_edits")
+
+
+def _selection(body: dict) -> A.Selection:
+    """The selection sent, as a Selection. A malformed one (a yes/no field that is not true or false, a number that is
+    not a number, a rate group without its rates) is refused with a 400 and a message, never a server error."""
+    d = body.get("selection") or {}
+    if not isinstance(d, dict):
+        raise ValueError("The selection must be an object.")
+    for k in _BOOL_FIELDS:
+        if k in d and not isinstance(d[k], bool):
+            raise ValueError(f"{k} must be true or false, not {d[k]!r}.")
+    try:
+        return A.Selection.from_dict(d)
+    except A.AnalysisError:
+        raise
+    except (TypeError, KeyError, ValueError) as exc:
+        raise ValueError(f"The selection is not valid ({type(exc).__name__}: {exc}).") from exc
+
+
 def register(app: FastAPI, state) -> None:
     @app.post("/api/analysis/inventory")
     def inventory(body: dict = Body(...)):
@@ -52,15 +72,21 @@ def register(app: FastAPI, state) -> None:
 
     @app.post("/api/analysis/split-rate-group")
     def split(body: dict = Body(...)):
-        groups = [A.RateGroup.from_dict(g) for g in body.get("rate_groups") or []]
-        out = A.split_rate_group(groups, int(body["rate"]), body.get("by") or "bead", body.get("values") or [])
+        rate = body.get("rate")
+        if isinstance(rate, bool) or not isinstance(rate, (int, float, str)) or not str(rate).strip().lstrip("-").isdigit():
+            raise ValueError("Give the commanded rate to split as a whole number, for example 100.")
+        try:
+            groups = [A.RateGroup.from_dict(g) for g in body.get("rate_groups") or []]
+        except (TypeError, KeyError, ValueError) as exc:
+            raise ValueError(f"A rate group is not valid ({type(exc).__name__}: {exc}).") from exc
+        out = A.split_rate_group(groups, int(str(rate).strip()), body.get("by") or "bead", body.get("values") or [])
         return _clean([g.to_dict() for g in out])
 
     @app.post("/api/analysis/run")
     def run(body: dict = Body(...)):
         """Run exactly the selection sent (``Selection.from_dict`` refuses one that does not state the required fields).
         Nothing is written."""
-        sel = A.Selection.from_dict(body.get("selection") or {})
+        sel = _selection(body)
         res = A.analyse(state.db(), sel)
         return _payload(A._jsonable(res.record()), res.tables())
 
@@ -87,7 +113,7 @@ def register(app: FastAPI, state) -> None:
 
     @app.post("/api/analysis/results")
     def save(body: dict = Body(...)):
-        sel = A.Selection.from_dict(body.get("selection") or {})
+        sel = _selection(body)
         res = A.analyse(state.db(), sel)
         p = A.save_result(state.db(), res, body.get("name") or None, figure_options=body.get("figure_options"))
         return {"name": p.name}
@@ -120,7 +146,7 @@ def register(app: FastAPI, state) -> None:
         name = (body.get("name") or "").strip()
         if not name:
             raise ValueError("A preset needs a name.")
-        sel = A.Selection.from_dict(body.get("selection") or {})
+        sel = _selection(body)
         p = A.save_preset(state.db(), sel, name, figure_options=body.get("figure_options"))
         return {"name": p.stem}
 

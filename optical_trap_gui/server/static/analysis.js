@@ -54,14 +54,17 @@ function setOption(k, v) {
 }
 function readOptions() {
   const out = {};
-  for (const [k, , kind] of OPTIONS) {
+  for (const [k, label, kind] of OPTIONS) {
     const v = $("an-options").querySelector(`[data-k="${k}"]`).value.trim();
     if (v === "") continue;  // not stated
     if (kind === "choice") out[k] = v === "true";
     else if (kind === "pool") out[k] = v;
     else if (v.toLowerCase() === "none") out[k] = null;
-    else if (kind === "int") out[k] = parseInt(v, 10);
-    else out[k] = Number(v);
+    else {
+      const n = Number(v);  // refuse text, NaN and Infinity here rather than send them (JSON would turn them into null)
+      if (!Number.isFinite(n) || (kind === "int" && !Number.isInteger(n))) throw new Error(`${label}: "${v}" is not ${kind === "int" ? "a whole number" : "a number"} (or none).`);
+      out[k] = n;
+    }
   }
   return out;
 }
@@ -292,12 +295,13 @@ async function drawAll() {
   let done = 0;
   for (const f of Object.keys(DRAW)) {
     const el = $("plot-" + f);
+    for (const old of $("box-" + f).querySelectorAll(".fig-error")) old.remove();  // a redraw clears earlier failures
     try {
       const n = await DRAW[f](r.series[f], el, pooling);
       el.dataset.npoints = String(n); el.dataset.error = "";
       el.onclick = null;
       if (!el._wired) { el._wired = true; el.on("plotly_click", (ev) => { const p = ev.points && ev.points[0]; if (p && typeof p.customdata === "string") location.hash = p.customdata; }); }
-    } catch (e) { el.dataset.error = String(e && e.message || e); el.dataset.npoints = "0"; el.insertAdjacentHTML("afterend", `<p class="status err">Figure failed to draw: ${esc(e.message)}</p>`); }
+    } catch (e) { el.dataset.error = String(e && e.message || e); el.dataset.npoints = "0"; el.insertAdjacentHTML("afterend", `<p class="status err fig-error">Figure failed to draw: ${esc(e.message)}</p>`); }
     $("cap-" + f).textContent = r.captions[f];
     done++;
   }
