@@ -255,7 +255,8 @@ are never changed. The tables of the active version are carried forward; a run p
 calibration version, from a new scan of the same folder) replaces its own FE, cycle and meta rows, and the version lists
 it under `runs_replaced`. The rupture table and run summary are rebuilt from the full cycle table. A run processed with a
 calibration that is no longer the active one is refused at commit. Tables: `fe/<bead>_<run>`, `cycles` (the scripts'
-`_all_cycles_raw`, full precision), `runs_meta`, `rupture_table`, `run_summary`.
+`_all_cycles_raw`, full precision, with the constant-force lifetime policy below), `runs_meta`, `rupture_table`,
+`run_summary`, `constant_lifetimes`. The version's `processing.json` records the policy under `lifetime_policy`.
 
 Constant-force runs fall back on the zipped/open branch templates of the same tether's dynamic runs that come before
 them in the scripts' order (bead folder, then `<stem>_params.dat`). `process` therefore also processes those dynamic
@@ -265,7 +266,7 @@ runs from the same import and records them as `template_runs` in the payload and
 
 ```
 python -m optical_trap_gui.cli process IMPORT_ID Bead_2/tether1_ppt_1000          # proposal in staging
-python -m optical_trap_gui.cli cycles --session 2026-12-02 [--table cycles|rupture_table|run_summary] [--out t.csv --rounded]
+python -m optical_trap_gui.cli cycles --session 2026-12-02 [--table cycles|rupture_table|run_summary|constant_lifetimes] [--out t.csv --rounded]
 python -m optical_trap_gui.cli qc-plot --session 2026-12-02 --bead Bead_2 --run tether1_ppt_1000 --cycle 3 --out-dir qc/
 ```
 
@@ -273,19 +274,41 @@ QC figures are drawn on demand from the stored FE trace and cycle row (force and
 extension, search window, event, rupture-force window, hold start); none are written to the store. `--out-dir` receives
 them at each cycle's `qc_plot` path, the same relative path the scripts used.
 
-### What is not settled here
+### Constant-force lifetimes (PR 5)
 
-Constant-force runs get the same event detection and the lifetime columns the script already wrote in the same pass,
-so the 11/19 table can be compared. Lifetime policy (hold start, lifetimes only for holds that ruptured, events before
-hold start, the 12/02 constant-force fixes) is PR 5; censored lifetimes are not analysed. The trace-inspection and
-processing screens are PR 8 and call this API.
+- **Hold start and end** are the first and last frames of the cycle at its lowest *measured* voltage (within 0.005 V),
+  not the commanded step-3 voltage. `hold_duration_s` is end minus start.
+- **Lifetime** (`lifetime_s = event_time_s - hold_start_s`, `censored = False`) is reported only for a hold that
+  ruptured at or after hold start. An event inside the 10 ms settle (`hold_settle_s`) keeps its lifetime; its
+  `hold_mean_force_pn` is empty because no frame lies between the settle and the event.
+- **A hold that survived** has no lifetime: `lifetime_s` is empty and `censored = True` stays as its label. This is the
+  one intended difference from the 9NT script, which stored the hold duration as a censored lifetime (11/19 Bead_3
+  `tether2_ppt_constant_5pN` cycle 0, `5.0039` s). The run summary's `lifetimes_s` no longer lists such holds (the script
+  wrote `5.004+`); `n_censored` still counts them.
+- **An event before hold start** (on the approach ramp) is labelled `event_before_hold_start`, keeps the signed
+  `event_minus_hold_start_s`, gets the `event_before_hold_start` QC flag, and has no lifetime.
+- **Already-open holds** (hold force nearer the run's open level than its zipped level; the zipped level uses events
+  with a lifetime of at least 0.2 s) have no lifetime.
+- **`hold_mean_force_pn`** is the mean force from hold start + 10 ms to two samples before the event, using the trace's
+  measured median sample interval; for a survived hold it runs to hold end.
+- **`constant_lifetimes`** holds only ruptured in-hold events (session, bead, tether, run, cycle, commanded and measured
+  step-3 voltage, hold start and duration, event time, lifetime, hold mean force, force after the event, rupture force,
+  post-event force, `cal_flag`, `k_per_mw`, QC flags, QC plot path). Survived, already-open and before-hold-start rows
+  stay in `cycles` and `rupture_table` for inspection.
+
+Censored-lifetime statistics (Kaplan–Meier, an MLE using survived holds), grouping of lifetimes by hold force and
+Figure 10 are PR 6 and PR 9. The trace-inspection and processing screens are PR 8 and call this API.
 
 ### Regression
 
 With `OTC_LEGACY_9NT_ROOT` set, `tests/gui/test_real_folder.py` processes the 2026-11-19 and 2026-12-02 raw folders
 through scan, process, approve and commit, and compares `cycles` with `_all_cycles_raw.csv`, `rupture_table` and
 `run_summary` (written with `%.4g`) with `rupture_table_9NT.csv` and `rupture_summary_by_run_9NT.csv`, every FE trace
-(`%.5g`) with `fe_data/*_fe.csv.gz`, and every run meta with `fe_data/*_meta.json`, byte for byte. The calibration
+(`%.5g`) with `fe_data/*_fe.csv.gz`, and every run meta with `fe_data/*_meta.json`, byte for byte. The only cells
+allowed to differ are the intended lifetime change on 11/19 `tether2_ppt_constant_5pN` cycle 0 (`lifetime_s` empty in
+`cycles` and `rupture_table`, and `lifetimes_s` `4.233` instead of `5.004+, 4.233` in `run_summary`); the tests compare
+cell by cell and assert exactly that difference and nothing else. `constant_lifetimes` must hold the 19 stored ruptured
+in-hold rows with identical lifetimes, hold starts and hold mean forces; 12/02 has no constant-force rows. The calibration
 records are the stored per-bead CSVs (11/19 Bead_2's flag text from the combined per-session CSV).
 
 The full-precision `loading_rate_pn_s` and `lr_r2` come from `numpy.polyfit`, whose last bits depend on the BLAS bundled

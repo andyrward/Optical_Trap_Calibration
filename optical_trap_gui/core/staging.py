@@ -778,7 +778,7 @@ class StagingImport:
                         runs_replaced |= {f"{b}/{r}" for b, r in zip(df.loc[~keep, "bead"], df.loc[~keep, "run"])}
                         df = df[keep]
                     (cycles if t["name"] == "cycles" else metas).append(df)
-                elif t["name"] in ("rupture_table", "run_summary"):
+                elif t["name"] in ("rupture_table", "run_summary", "constant_lifetimes"):
                     continue  # rebuilt below from the full cycle table
                 else:
                     tables[t["name"]] = df
@@ -816,6 +816,7 @@ class StagingImport:
                 table, summary = proc.build_rupture_tables(all_cycles, self.session_label)
                 tables["rupture_table"] = table
                 tables["run_summary"] = summary
+                tables["constant_lifetimes"] = proc.build_constant_lifetimes(table)
             settings = {json.dumps(i["payload"]["settings"], sort_keys=True) for i in raw_items}
             if len(settings) != 1:
                 raise StagingError("The runs in this commit were processed with different settings. Process them again.")
@@ -823,6 +824,7 @@ class StagingImport:
                 "source": "raw_processing" if not legacy_items else "legacy_import+raw_processing",
                 "recomputed": True, "method": proc.METHOD, "settings": json.loads(settings.pop()),
                 "calibration": calib, "runs_replaced": sorted(runs_replaced), "template_runs": templates,
+                "lifetime_policy": proc.LIFETIME_POLICY,
                 "note": "FE traces, events and loading rates were computed from raw with each bead's own active calibration.",
             })
             if legacy_items:

@@ -38,11 +38,11 @@ class Truth:
 
 
 def _write(folder: Path, stem: str, F: np.ndarray, X: np.ndarray, V: np.ndarray, params: str, *, seed: int,
-           state: np.ndarray | None = None, f_noise: float = 0.15, x_noise: float = 2.0) -> None:
+           state: np.ndarray | None = None, f_noise: float = 0.15, x_noise: float = 2.0, dt: float = DT) -> None:
     """Write the .dat / _Voltage.dat / _params.dat for force F (pN), corrected extension X (nm) and voltage V."""
     rng = np.random.default_rng(seed)
     n = len(F)
-    t = np.arange(n) * DT
+    t = np.arange(n) * dt
     trap1 = TRAP1_ZERO + (F + rng.normal(0, f_noise, n)) / K
     trap2 = trap1 + X + rng.normal(0, x_noise, n) + R1 + R2
     state = np.full(n, 7.0) if state is None else state
@@ -93,35 +93,56 @@ def puppet_dynamic(folder: Path, stem: str = "tether1_ppt_1000", *, rate: int = 
 
 
 def puppet_constant(folder: Path, stem: str = "tether1_ppt_constant_8pN", *, hold_force_pn: float = 8.0,
-                    rupture_after_s: list[float | None] = (0.8, None), drop_pn: float = 3.0, seed: int = 2) -> Truth:
-    """A constant-force puppet run: approach to 6.78 V, hold at ``hold_force_pn``, optional event during the hold."""
+                    rupture_after_s: list[float | str | None] = (0.8, None), drop_pn: float = 3.0, seed: int = 2,
+                    dt: float = DT) -> Truth:
+    """A constant-force puppet run: approach to 6.78 V, hold at ``hold_force_pn``, optional event during the hold.
+
+    Each entry of ``rupture_after_s`` is one cycle: seconds into the hold for an event during the hold, ``None`` for a
+    hold that survives, ``"ramp"`` for an event on the approach ramp (three quarters of the way along, so before hold
+    start), or ``"open"`` for a tether that is already open for the whole cycle (open branch, force ``hold - drop``).
+    Segment durations are fixed in seconds, so ``dt`` changes only the sample rate.
+    """
     F, X, V, events = [], [], [], []
-    n_top, n_down, n_plat, n_ramp, n_hold, n_up = 1500, 200, 300, 200, 2000, 300
+    sc = DT / dt
+    n_top, n_down, n_plat, n_ramp, n_hold, n_up = (int(round(n * sc)) for n in (1500, 200, 300, 200, 2000, 300))
 
     def add(f, x, v):
         F.extend(f); X.extend(x); V.extend(v)
 
     for c, rup in enumerate(rupture_after_s):
-        add(np.zeros(n_top), np.full(n_top, X0 - 500), np.full(n_top, 9.17))
-        add(np.linspace(0, 2, n_down), np.linspace(X0 - 500, X0, n_down), np.linspace(9.17, 7.2, n_down))
-        add(np.full(n_plat, 2.0), np.full(n_plat, X0), np.full(n_plat, 7.2))
+        xo = OPEN_EXTRA if rup == "open" else 0.0  # an already-open tether is on the open branch from the start
+        add(np.zeros(n_top), np.full(n_top, X0 - 500 + xo), np.full(n_top, 9.17))
+        add(np.linspace(0, 2, n_down), np.linspace(X0 - 500 + xo, X0 + xo, n_down), np.linspace(9.17, 7.2, n_down))
+        add(np.full(n_plat, 2.0), np.full(n_plat, X0 + xo), np.full(n_plat, 7.2))
+        ramp_start = len(F)
         f = np.linspace(2.0, hold_force_pn, n_ramp)
-        add(f, X0 + COMPLIANCE * (f - 2.0), np.linspace(7.2, 6.78, n_ramp))
+        ramp_open = np.zeros(n_ramp, bool)
+        if rup == "ramp":
+            k_ev = int(0.75 * n_ramp)
+            ramp_open[k_ev:] = True
+            events.append({"cycle": c, "sample": ramp_start + k_ev, "time_s": (ramp_start + k_ev) * dt,
+                           "force_pn": float(f[k_ev]), "before_hold": True})
+        elif rup == "open":
+            ramp_open[:] = True
+            events.append({"cycle": c, "sample": None, "already_open": True})
+        f = f - drop_pn * ramp_open
+        add(f, X0 + COMPLIANCE * (f - 2.0) + OPEN_EXTRA * ramp_open, np.linspace(7.2, 6.78, n_ramp))
         start = len(F)
         fh = np.full(n_hold, hold_force_pn)
-        opened = np.zeros(n_hold, bool)
-        if rup is not None:
-            k_ev = int(round(rup / DT))
+        opened = np.full(n_hold, bool(ramp_open[-1]))
+        if isinstance(rup, float):
+            k_ev = int(round(rup / dt))
             opened[k_ev:] = True
-            fh = fh - drop_pn * opened
-            events.append({"cycle": c, "sample": start + k_ev, "time_s": (start + k_ev) * DT, "force_pn": hold_force_pn})
-        else:
-            events.append({"cycle": c, "sample": None})
+            events.append({"cycle": c, "sample": start + k_ev, "time_s": (start + k_ev) * dt, "force_pn": hold_force_pn,
+                           "hold_start_s": start * dt, "lifetime_s": k_ev * dt})
+        elif rup is None:
+            events.append({"cycle": c, "sample": None, "hold_start_s": start * dt, "hold_duration_s": (n_hold - 1) * dt})
+        fh = fh - drop_pn * opened
         xh = X0 + COMPLIANCE * (fh - 2.0) + OPEN_EXTRA * opened
         add(fh, xh, np.full(n_hold, 6.78))
-        add(np.linspace(fh[-1], 0, n_up), np.linspace(xh[-1], X0 - 500, n_up), np.linspace(6.78, 9.17, n_up))
+        add(np.linspace(fh[-1], 0, n_up), np.linspace(xh[-1], X0 - 500 + xo, n_up), np.linspace(6.78, 9.17, n_up))
     add(np.zeros(n_top), np.full(n_top, X0 - 500), np.full(n_top, 9.17))
-    _write(folder, stem, np.array(F), np.array(X), np.array(V), SCHEDULE_CONSTANT, seed=seed)
+    _write(folder, stem, np.array(F), np.array(X), np.array(V), SCHEDULE_CONSTANT, seed=seed, dt=dt)
     return Truth(len(F), events)
 
 

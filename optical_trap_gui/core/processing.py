@@ -472,7 +472,9 @@ class RunProcessor:
                         row["event_minus_hold_start_s"] = float(tv[ev] - hs)
                         m2 = (tv >= settle) & (tv <= he); row["hold_force_after_event_pn"] = float(np.mean(Fv[m2])) if m2.any() else np.nan
                     else:
-                        row["lifetime_s"] = float(he - hs); row["censored"] = True
+                        # PR 5 lifetime policy: a hold that survived has no lifetime (the 9NT script stored the hold
+                        # duration here as a censored lifetime). ``censored`` stays True as the "survived" label.
+                        row["lifetime_s"] = np.nan; row["censored"] = True
                         m = (tv >= settle) & (tv <= he); row["hold_mean_force_pn"] = float(np.mean(Fv[m]))
                 row["_vi"] = vi; row["_ev"] = ev; row["_lrw"] = lrw; row["_a"] = a; row["_b"] = b
                 rows.append(row)
@@ -652,13 +654,52 @@ def build_rupture_tables(cycles: pd.DataFrame, session: str) -> tuple[pd.DataFra
             h = g[~g.already_open]
             s.update(step3_V_params=g.commanded_step3_V_params.iloc[0] if "commanded_step3_V_params" in g else np.nan,
                      step3_V_measured_per_hold=", ".join(f"{x:.2f}" for x in g.step3_V_measured),
-                     lifetimes_s=", ".join(("nan" if pd.isna(x) else f"{x:.3f}") + ("+" if c is True else "") for x, c in zip(h.lifetime_s, h.censored)),
+                     # Survived holds have no lifetime and are not listed (the script listed them as "<duration>+").
+                     lifetimes_s=", ".join("nan" if pd.isna(x) else f"{x:.3f}" for x, c in zip(h.lifetime_s, h.censored) if pd.isna(c) or c == False),  # noqa: E712
                      n_censored=int((h.censored == True).sum()), n_event_before_hold_start=int(g.event_minus_hold_start_s.notna().sum()),  # noqa: E712
                      median_lifetime_uncensored_s=h[(h.censored == False)].lifetime_s.median(),  # noqa: E712
                      mean_hold_force_pn=", ".join("nan" if pd.isna(x) else f"{x:.2f}" for x in h.hold_mean_force_pn),
                      median_event_force_pn=g[g.event].rupture_force_pn.median())
         S.append(s)
     return tab.reset_index(drop=True), pd.DataFrame(S)
+
+
+CONSTANT_LIFETIME_COLUMNS = [
+    "session", "bead", "tether", "run", "cycle", "commanded_rate_param", "commanded_step3_V_params", "step3_V_measured",
+    "hold_start_s", "hold_duration_s", "event_time_s", "lifetime_s", "hold_mean_force_pn", "hold_force_after_event_pn",
+    "rupture_force_pn", "post_event_force_pn", "cal_flag", "k_per_mw", "qc_flags", "qc_plot"]
+
+# Recorded in every processing version that holds raw-processed runs (processing.json ``params.lifetime_policy``).
+LIFETIME_POLICY = {
+    "version": 1,
+    "hold_start": "first frame of the cycle at its lowest measured voltage (within 0.005 V)",
+    "hold_end": "last frame at that voltage",
+    "lifetime": "event time minus hold start, for holds that ruptured during the hold only",
+    "survived_holds": "no lifetime (lifetime_s empty, censored=True as a label); left out of constant_lifetimes",
+    "events_before_hold_start": "labelled event_before_hold_start, with event_minus_hold_start_s; no lifetime",
+    "events_inside_settle": "lifetime kept; hold_mean_force_pn empty when no frame lies between the settle and the event",
+    "already_open": "hold force nearer the run's open level than its zipped level (zipped level from events with lifetime >= 0.2 s)",
+    "hold_settle_s_setting": "hold_settle_s",
+    "hold_mean_force": "mean force from hold start + hold_settle_s to 2 samples (measured median dt) before the event",
+    "calibration": "each bead's own active calibration only",
+}
+
+
+def build_constant_lifetimes(rupture_table: pd.DataFrame) -> pd.DataFrame:
+    """The constant-force lifetime table: one row per hold that ruptured during the hold, nothing else.
+
+    Built from the rupture table, so it carries its QC flags. Survived holds, already-open holds and events before
+    hold start have no lifetime and are left out.
+    """
+    t = rupture_table
+    if len(t) == 0 or "experiment_type" not in t.columns:
+        return pd.DataFrame(columns=CONSTANT_LIFETIME_COLUMNS)
+    m = (t.experiment_type == "constant") & (t.event == True) & t.lifetime_s.notna()  # noqa: E712
+    out = t.loc[m].copy()
+    for c in CONSTANT_LIFETIME_COLUMNS:
+        if c not in out.columns:
+            out[c] = np.nan
+    return out[CONSTANT_LIFETIME_COLUMNS].reset_index(drop=True)
 
 
 # --------------------------------------------------------------------------- whole session
