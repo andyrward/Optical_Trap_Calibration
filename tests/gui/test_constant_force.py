@@ -95,7 +95,9 @@ def test_hold_mean_force(mixed):
 
 
 def test_lifetime_table_and_summary(mixed):
-    tab, summary = proc.build_rupture_tables(mixed.cycles_frame(), SESSION)
+    cycles = mixed.cycles_frame().copy()
+    cycles["censored"] = cycles["censored"].astype("boolean")
+    tab, summary = proc.build_rupture_tables(cycles, SESSION)
     lt = proc.build_constant_lifetimes(tab)
     assert list(lt.columns) == proc.CONSTANT_LIFETIME_COLUMNS
     assert list(lt["cycle"]) == [0, 4, 5]

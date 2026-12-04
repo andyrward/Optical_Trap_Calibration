@@ -655,7 +655,7 @@ def build_rupture_tables(cycles: pd.DataFrame, session: str) -> tuple[pd.DataFra
             s.update(step3_V_params=g.commanded_step3_V_params.iloc[0] if "commanded_step3_V_params" in g else np.nan,
                      step3_V_measured_per_hold=", ".join(f"{x:.2f}" for x in g.step3_V_measured),
                      # Survived holds have no lifetime and are not listed (the script listed them as "<duration>+").
-                     lifetimes_s=", ".join("nan" if pd.isna(x) else f"{x:.3f}" for x, c in zip(h.lifetime_s, h.censored) if c is not True),
+                     lifetimes_s=", ".join("nan" if pd.isna(x) else f"{x:.3f}" for x, c in zip(h.lifetime_s, h.censored) if pd.isna(c) or c == False),  # noqa: E712
                      n_censored=int((h.censored == True).sum()), n_event_before_hold_start=int(g.event_minus_hold_start_s.notna().sum()),  # noqa: E712
                      median_lifetime_uncensored_s=h[(h.censored == False)].lifetime_s.median(),  # noqa: E712
                      mean_hold_force_pn=", ".join("nan" if pd.isna(x) else f"{x:.2f}" for x in h.hold_mean_force_pn),
