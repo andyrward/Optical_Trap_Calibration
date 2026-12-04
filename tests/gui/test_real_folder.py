@@ -78,6 +78,8 @@ def test_real_calibration_reproduces_the_csv(session, raw, expected):
 # output is compared byte for byte with the stored 9NT outputs, written with the scripts' own CSV writers.
 import gzip  # noqa: E402
 import io  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
 
 from optical_trap_gui.core import Database  # noqa: E402
 
@@ -146,21 +148,71 @@ def _csv(df, **kw):
 
 
 @pytest.mark.parametrize("session", ["2026-11-19", "2026-12-02"])
-def test_real_processing_reproduces_cycle_tables_exactly(processed, session):
+def test_real_processing_reproduces_rounded_tables_exactly(processed, session):
+    """Runs on every Python: the rounded tables (``%.4g``) and the row counts match the stored 9NT outputs byte for byte."""
     _, out = processed
     sess, _, _ = out[session]
     stored = _processing_cases()[session]["stored"] / "results"
     cycles = sess.read_table("cycles")
-    assert _csv(cycles) == (stored / "_all_cycles_raw.csv").read_bytes()
     assert _csv(sess.read_table("rupture_table"), float_format="%.4g") == (stored / "rupture_table_9NT.csv").read_bytes()
     assert _csv(sess.read_table("run_summary"), float_format="%.4g") == (stored / "rupture_summary_by_run_9NT.csv").read_bytes()
-    src = pd.read_csv(stored / "_all_cycles_raw.csv", low_memory=False)
-    assert pd.read_csv(io.BytesIO(_csv(cycles)), low_memory=False).equals(src)
     if session == "2026-11-19":
         assert len(cycles) == 143 and (cycles.experiment_type == "dynamic").sum() == 113
         assert set(cycles.loc[cycles.cal_flag.fillna("") != "", "bead"]) == {"Bead_2"}
     else:
         assert len(cycles) == 35 and (cycles.cal_flag.fillna("") == "").all()
+
+
+# numpy.polyfit (the loading-rate fit) gives different last bits under the BLAS bundled with numpy for Python 3.10
+# (numpy 2.2.6, OpenBLAS 0.3.29) than under the one the stored tables were made with (numpy 2.5, Python 3.13, OpenBLAS
+# 0.3.34): loading_rate_pn_s and lr_r2 differ by at most about 3e-12 relative. The original rupture_pipeline.py does the
+# same on that Python, so the exact comparison with the stored file only applies on Python >= 3.11; on 3.10 the port is
+# compared with the original script run on the same machine instead (test_real_processing_matches_original_script...).
+PY310 = sys.version_info < (3, 11)
+
+
+@pytest.mark.skipif(PY310, reason="full-precision loading_rate_pn_s / lr_r2 depend on the numpy BLAS build (numpy.polyfit "
+                                  "last bits differ on Python 3.10); there the port is compared with the original script instead")
+@pytest.mark.parametrize("session", ["2026-11-19", "2026-12-02"])
+def test_real_processing_reproduces_full_precision_cycles_exactly(processed, session):
+    _, out = processed
+    sess, _, _ = out[session]
+    stored = _processing_cases()[session]["stored"] / "results"
+    cycles = sess.read_table("cycles")
+    assert _csv(cycles) == (stored / "_all_cycles_raw.csv").read_bytes()
+    src = pd.read_csv(stored / "_all_cycles_raw.csv", low_memory=False)
+    assert pd.read_csv(io.BytesIO(_csv(cycles)), low_memory=False).equals(src)
+
+
+@pytest.fixture(scope="module")
+def original_runs(tmp_path_factory):
+    """Run the original ``rupture_pipeline.py`` (from the session's ``scripts/`` folder, unchanged) on this Python."""
+    out = {}
+    for session, folder, cal_csv in (("2026-11-19", "2026_11_19_9Zipper_unzipping", "calibration/calibration_track1_per_bead.csv"),
+                                     ("2026-12-02", "2026_12_02_9Zipper_unzipping", "calibration/calibration_track1_per_bead_2026_12_02.csv")):
+        base = Path(ROOT) / folder
+        script = Path(ROOT) / "2026_11_19_9Zipper_unzipping" / "scripts" / "rupture_pipeline.py"
+        dest = tmp_path_factory.mktemp(f"orig_{session}")
+        proc_ = subprocess.run([sys.executable, str(script), "--session", session, "--data-root", str(base), "--out-root", str(dest),
+                                "--cal-csv", str(base / cal_csv)], capture_output=True, text=True, timeout=1500)
+        assert proc_.returncode == 0, proc_.stderr[-2000:]
+        out[session] = dest
+    return out
+
+
+@pytest.mark.parametrize("session", ["2026-11-19", "2026-12-02"])
+def test_real_processing_matches_original_script_run_on_this_machine(processed, original_runs, session):
+    """Same Python, same numpy: the port and the original script give identical bytes (full precision included)."""
+    _, out = processed
+    sess, imp, done = out[session]
+    dest = original_runs[session]
+    assert _csv(sess.read_table("cycles")) == (dest / "results" / "_all_cycles_raw.csv").read_bytes()
+    for it in done:
+        name = f"{it['bead']}_{it['run']}"
+        assert _csv(sess.read_table(f"fe/{name}"), float_format="%.5g") == gzip.open(dest / "fe_data" / f"{name}_fe.csv.gz").read(), name
+        meta = (imp.dir / imp.item(it["id"])["payload"]["dir"] / "meta.json").read_bytes()
+        assert meta == (dest / "fe_data" / f"{name}_meta.json").read_bytes(), name
+    assert len(list((dest / "fe_data").glob("*_fe.csv.gz"))) == len(done)
 
 
 @pytest.mark.parametrize("session", ["2026-11-19", "2026-12-02"])

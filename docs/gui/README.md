@@ -290,5 +290,9 @@ records are the stored per-bead CSVs (11/19 Bead_2's flag text from the combined
 
 The full-precision `loading_rate_pn_s` and `lr_r2` come from `numpy.polyfit`, whose last bits depend on the BLAS bundled
 with numpy. The stored tables were made with a numpy whose BLAS gives the same bits as numpy 2.5 / Python 3.13 here;
-under Python 3.10 (numpy 2.2.6) the original script itself gives values that differ in the last bits (at most about
-3e-12 relative), so the exact `_all_cycles_raw.csv` check fails there while every rounded table and FE trace still match.
+under Python 3.10 (numpy 2.2.6, the newest numpy for 3.10) the original script itself gives values that differ in the
+last bits (at most about 3e-12 relative). So the exact full-precision comparison with the stored `_all_cycles_raw.csv`
+runs on Python 3.11 and later and is skipped on 3.10 with that reason stated; no tolerance is used anywhere. On every
+Python, a separate test runs the original `rupture_pipeline.py` from the session's `scripts/` folder on the same machine and
+requires the port's cycle table, FE traces and run meta to be byte-identical to its output. Every other exact check
+(rounded tables, FE traces, meta files) also runs on 3.10.
