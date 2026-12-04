@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from optical_trap_gui.core import StagedFileChanged, StagingError, StagingImport, list_imports
+from optical_trap_gui.core import CalibrationMissing, StagedFileChanged, StagingError, StagingImport, list_imports
 
 from .synthetic_import import make_raw
 
@@ -76,11 +76,14 @@ def test_status_flow_and_history(imp):
         imp.approve(k)
     res = imp.preview(k)
     assert res["status"] == "viewed" and res["summary"]["dat"]["n_rows"] == 30
-    assert imp.process(k)["status"] == "processed"
+    # processing a raw run needs this bead's own calibration in the store; nothing changes when it is missing
+    with pytest.raises(CalibrationMissing, match="never borrowed"):
+        imp.process(k)
+    assert imp.item(k)["status"] == "viewed" and imp.item(k)["payload"] is None
     assert imp.approve(k)["status"] == "approved"
     assert (imp.item(k)["run_type"], imp.item(k)["run_subtype"], imp.item(k)["type_source"]) == ("puppet", "dynamic", "params")
     events = [h["event"] for h in imp.history(k)]
-    assert events == ["preview", "process", "approve"]
+    assert events == ["preview", "approve"]
     assert imp.history(k)[0]["from"] == "pending" and imp.history(k)[0]["to"] == "viewed"
     # reloading from disk gives the same state
     again = StagingImport(imp.db, "imp1")

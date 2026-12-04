@@ -1,7 +1,8 @@
-"""Command line for the staged import (scan, list, preview, process, label, approve, reject, skip, commit) and calibrations.
+"""Command line for the staged import (scan, list, preview, process, label, approve, reject, skip, commit), calibrations,
+and processed results (cycle tables and on-demand QC figures).
 
 Run it as ``python -m optical_trap_gui.cli --help``. Every command that changes anything works on a staging import,
-and only ``commit`` writes to the master store.
+and only ``commit`` writes to the master store. ``cycles`` and ``qc-plot`` only read the store.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from pathlib import Path
 from .core import Database, StagingError, StagingImport, list_imports
 from .core import rawfiles as rf
 from .core.calibration import CalibrationSettings
+from .core import processing as proc
 
 
 def _db(args: argparse.Namespace, *, create: bool = False) -> Database:
@@ -53,6 +55,24 @@ def _cal_setting(text: str) -> tuple[str, object]:
     return key, (int(val) if fields[key] in (int, "int") else float(val))
 
 
+def _det_setting(text: str) -> tuple[str, object]:
+    key, _, val = text.partition("=")
+    simple = {f.name: f.type for f in dataclasses.fields(proc.ProcessingSettings)
+              if f.name not in ("det_windows", "det_min_extension_by_key", "rup_win")}
+    if key not in simple or not _:
+        raise argparse.ArgumentTypeError(f"use key=value with key one of {sorted(simple)}")
+    if val.lower() in ("none", "off", ""):
+        return key, None
+    return key, (int(val) if simple[key] in (int, "int") else float(val))
+
+
+def _min_ext(text: str):
+    try:
+        return proc.parse_min_extension_spec(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def _row(it: dict) -> dict:
     return {"id": it["id"], "kind": it["kind"], "status": it["status"],
             "type": _type_label(it),
@@ -77,6 +97,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--legacy-session-value", help="Text in the old tables' session column (default: the session label).")
     s.add_argument("--cal-setting", action="append", type=_cal_setting, default=[], metavar="KEY=VALUE",
                    help="Override a calibration setting or flag threshold, for example max_rms_log10=0.3.")
+    s.add_argument("--det-setting", action="append", type=_det_setting, default=[], metavar="KEY=VALUE",
+                   help="Override a detection or loading-rate setting, for example det_drop_pn=2 or "
+                        "det_min_extension_nm=3250 (the absolute extension floor is off by default).")
+    s.add_argument("--det-min-extension", action="append", type=_min_ext, default=[], metavar="BEAD[:TETHER]=NM",
+                   help="Per-bead or per-tether pre-event extension floor, for example Bead_3:tether2=3250. Repeatable.")
 
     sub.add_parser("imports", help="List the staging imports in this database.")
     for name, helptext in (("list", "List the items of an import."), ("show", "Show one import's history.")):
@@ -117,6 +142,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--session", required=True)
     s.add_argument("--bead", required=True)
     s.add_argument("--plot-out", help="Copy the stored PSD-fit PNG to this path.")
+    s = sub.add_parser("cycles", help="Show or write a processed table (rupture table, all cycle rows, or per-run summary).")
+    s.add_argument("--session", required=True)
+    s.add_argument("--version", help="Processing version (default: the active one).")
+    s.add_argument("--table", default="rupture_table", choices=("rupture_table", "cycles", "run_summary"))
+    s.add_argument("--bead")
+    s.add_argument("--run")
+    s.add_argument("--out", help="Write the table to this CSV path (full precision unless --rounded).")
+    s.add_argument("--rounded", action="store_true", help="Write floats with 4 significant digits, as the 9NT scripts did.")
+    s = sub.add_parser("qc-plot", help="Draw QC figures for processed cycles from the stored FE trace (nothing is stored).")
+    s.add_argument("--session", required=True)
+    s.add_argument("--bead", required=True)
+    s.add_argument("--run", required=True)
+    s.add_argument("--cycle", type=int, action="append", help="Cycle number (repeatable; default: every cycle of the run).")
+    s.add_argument("--version", help="Processing version (default: the active one).")
+    s.add_argument("--out-dir", required=True, help="Figures are written to <out-dir>/<qc_plot path of each cycle>.")
     return p
 
 
@@ -129,7 +169,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             imp = StagingImport.scan(db, args.raw_dir, args.session, import_id=args.import_id, notes=args.notes,
                                      legacy_root=args.legacy_root, legacy_cal_csv=args.legacy_cal_csv,
                                      legacy_session_value=args.legacy_session_value,
-                                     cal_settings=dict(args.cal_setting) or None)
+                                     cal_settings=dict(args.cal_setting) or None,
+                                     processing_settings={**dict(args.det_setting),
+                                                          **({"det_min_extension_by_key": dict(args.det_min_extension)}
+                                                             if args.det_min_extension else {})} or None)
             if out:
                 out({"import_id": imp.import_id, "counts": imp.counts(), "items": imp.items()})
             else:
@@ -153,6 +196,34 @@ def main(argv: Sequence[str] | None = None) -> int:
                       f"k = {rec.get('k_pn_nm_clean')} pN/nm, k/mW = {rec.get('k_per_mw_clean')}, "
                       f"flag = {rec.get('cal_flag') or 'none'}")
                 print(f"figure: {fig or '(none)'}")
+            return 0
+        if args.cmd in ("cycles", "qc-plot"):
+            sess = db.session(args.session)
+            name = args.table if args.cmd == "cycles" else "cycles"
+            df = sess.read_table(name, args.version)
+            for col in ("bead", "run"):
+                if getattr(args, col) and col in df.columns:
+                    df = df[df[col] == getattr(args, col)]
+            if args.cmd == "cycles":
+                if args.out:
+                    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+                    df.to_csv(args.out, index=False, float_format="%.4g" if args.rounded else None)
+                    print(f"wrote {len(df)} rows to {args.out}")
+                elif out:
+                    out(df.to_dict(orient="records"))
+                else:
+                    cols = [c for c in ("session", "bead", "run", "cycle", "experiment_type", "commanded_rate_param", "event",
+                                        "rupture_force_pn", "loading_rate_pn_s", "lr_r2", "cal_flag", "qc_flags",
+                                        "type", "n_cycles", "n_events", "median_rupture_force_pn") if c in df.columns]
+                    print(df[cols].to_string(index=False) if len(df) else "(no rows)")
+                return 0
+            if df.empty:
+                raise LookupError(f"No processed cycles for {args.session} {args.bead} {args.run}.")
+            if args.cycle:
+                df = df[df["cycle"].isin(args.cycle)]
+            fe = sess.read_table(proc.fe_table_name(args.bead, args.run), args.version)
+            paths = proc.export_qc_plots({(args.bead, args.run): fe}, df, args.out_dir)
+            print(json.dumps([str(p) for p in paths]) if out else "\n".join(str(p) for p in paths) or "(none)")
             return 0
         if args.cmd == "imports":
             ids = list_imports(db)
@@ -197,9 +268,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                         print(f"  figure: {fig}")
                         if args.open:
                             webbrowser.open(Path(fig).resolve().as_uri())
-                elif args.cmd == "process" and res.get("payload", {}).get("figure"):
-                    print(f"{res['id']}: {res['status']}  {res['payload'].get('detail', '')}")
-                    print(f"  figure: {imp.figure_path(item_id)}")
+                elif args.cmd == "process":
+                    print(f"{res['id']}: {res['status']}  {(res.get('payload') or {}).get('detail', '')}")
+                    if (res.get("payload") or {}).get("figure"):
+                        print(f"  figure: {imp.figure_path(item_id)}")
                 else:
                     print(f"{res['id']}: {res['status']}")
         elif args.cmd == "label-type":

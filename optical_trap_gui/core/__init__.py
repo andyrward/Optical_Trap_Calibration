@@ -12,7 +12,15 @@ from .store import (
     Session,
 )
 from .manifest import RawFileError, RawFileMismatch, RawFileMissing
-from .calibration import CalibrationError, CalibrationSettings, apply_k_per_mw, calibrate_bead, write_psd_figure
+from .calibration import (
+    CalibrationError,
+    CalibrationSettings,
+    apply_k_per_mw,
+    calibrate_bead,
+    check_calibration_bead,
+    write_psd_figure,
+)
+from .processing import ProcessingError, ProcessingSettings, RunProcessor, build_rupture_tables, plot_cycle, process_session
 from .staging import STATUSES, StagedFileChanged, StagingError, StagingImport, list_imports
 
 __all__ = [
@@ -26,11 +34,14 @@ __all__ = [
     "Database",
     "DatabaseRootNotConfigured",
     "EditError",
+    "ProcessingError",
+    "ProcessingSettings",
     "ProcessingVersionError",
     "RawFileError",
     "RawFileMismatch",
     "RawFileMissing",
     "RunKey",
+    "RunProcessor",
     "SCHEMA_VERSION",
     "STATUSES",
     "StagedFileChanged",
@@ -38,8 +49,12 @@ __all__ = [
     "StagingImport",
     "Session",
     "apply_k_per_mw",
+    "build_rupture_tables",
     "calibrate_bead",
+    "check_calibration_bead",
     "list_imports",
+    "plot_cycle",
+    "process_session",
     "write_psd_figure",
     "resolve_db_root",
 ]

@@ -4,7 +4,11 @@
 pending list. Each item then moves through the statuses below, and only ``approved`` items reach the store, by reference
 with a SHA-256 manifest. Every status change is logged with a time, and ``reject`` and ``skip`` need a reason. Rejected
 and skipped items stay in the list and can be reviewed again, and a later commit adds a new processing version without
-touching earlier ones.
+touching earlier ones. An item must have been previewed before it can be approved.
+
+``process`` on a run item of a raw (non-legacy) import computes the full force-extension trace, the detected events
+and the loading rates with that bead's own active calibration (:mod:`optical_trap_gui.core.processing`) and keeps them in
+the staging folder. ``commit`` then writes them as a new processing version.
 """
 
 from __future__ import annotations
@@ -22,9 +26,10 @@ import pandas as pd
 
 from . import rawfiles as rf
 from . import calibration as cal
+from . import processing as proc
 from .legacy import LegacySource
 from .manifest import safe_rel_path, sha256_file
-from .store import Database, Session, _now, _check_label, read_parquet, write_parquet
+from .store import CalibrationMissing, Database, Session, _now, _check_label, read_parquet, write_parquet
 
 STATUSES = ("pending", "viewed", "processed", "approved", "rejected", "skipped")
 STAGING_SCHEMA = 1
@@ -48,6 +53,25 @@ def _atomic_write_json(path: Path, obj: Any) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(obj, indent=2, sort_keys=True, default=str) + "\n")
     os.replace(tmp, path)
+
+
+def _concat_rows(frames: Sequence[pd.DataFrame]) -> pd.DataFrame | None:
+    """Stack row tables without pandas' empty/all-NA concat warning, keeping the first-seen column order."""
+    frames = [f for f in frames if f is not None and len(f.columns)]
+    if not frames:
+        return None
+    cols: list[str] = []
+    for f in frames:
+        cols.extend(c for c in f.columns if c not in cols)
+    kept = [f.dropna(axis=1, how="all") for f in frames if len(f)]
+    if not kept:
+        return pd.DataFrame(columns=cols)
+    return pd.concat(kept, ignore_index=True).reindex(columns=cols)
+
+
+def _run_order(it: dict[str, Any]) -> tuple[str, str]:
+    """The 9NT scripts' run order (bead folder, then ``<stem>_params.dat``); constant runs depend on it."""
+    return proc.run_sort_key(Path(it["files"]["dat"]).parent.name, it["run"])
 
 
 def staging_root(db: Database) -> Path:
@@ -155,7 +179,8 @@ class StagingImport:
     def scan(cls, db: Database, raw_dir: str | Path, session: str, *, import_id: str | None = None, notes: str = "",
              legacy_root: str | Path | None = None, legacy_cal_csv: str | Path | None = None,
              legacy_session_value: str | None = None,
-             cal_settings: cal.CalibrationSettings | Mapping[str, Any] | None = None) -> "StagingImport":
+             cal_settings: cal.CalibrationSettings | Mapping[str, Any] | None = None,
+             processing_settings: "proc.ProcessingSettings | Mapping[str, Any] | None" = None) -> "StagingImport":
         """List what is in ``raw_dir`` as pending items. The master store is not changed."""
         _check_label(session)
         raw_dir = Path(raw_dir)
@@ -183,7 +208,10 @@ class StagingImport:
         if isinstance(cal_settings, Mapping):
             cal_settings = cal.CalibrationSettings(**cal_settings)
         cal_settings = cal_settings or cal.CalibrationSettings()
-        data = {"staging_schema": STAGING_SCHEMA, "cal_settings": dataclasses.asdict(cal_settings), "import_id": import_id, "created": _now(), "session": session,
+        if not isinstance(processing_settings, proc.ProcessingSettings):
+            processing_settings = proc.ProcessingSettings.from_record(processing_settings)
+        data = {"staging_schema": STAGING_SCHEMA, "cal_settings": dataclasses.asdict(cal_settings),
+                "processing_settings": processing_settings.as_record(), "import_id": import_id, "created": _now(), "session": session,
                 "raw_dir": str(raw_dir.resolve()), "notes": notes, "notes_files": notes_files, "legacy": legacy,
                 "items": items, "history": [{"time": _now(), "item": None, "event": "scan",
                                              "detail": f"{len(items)} items found, {len(notes_files)} note files"}]}
@@ -251,6 +279,31 @@ class StagingImport:
     def cal_settings(self) -> cal.CalibrationSettings:
         return cal.CalibrationSettings(**self.data.get("cal_settings", {}))
 
+    @property
+    def processing_settings(self) -> proc.ProcessingSettings:
+        """Detection and loading-rate settings for run processing (defaults: the 9NT pipeline values)."""
+        return proc.ProcessingSettings.from_record(self.data.get("processing_settings"))
+
+    def set_processing_settings(self, settings: proc.ProcessingSettings | Mapping[str, Any]) -> proc.ProcessingSettings:
+        """Change the processing settings. Proposals already built from raw are dropped and approvals withdrawn."""
+        if not isinstance(settings, proc.ProcessingSettings):
+            settings = proc.ProcessingSettings.from_record(settings)
+        self.data["processing_settings"] = settings.as_record()
+        self._log(None, "settings", json.dumps(settings.as_record(), sort_keys=True))
+        for it in self.data["items"]:
+            if it["committed"] or (it.get("payload") or {}).get("kind") != "raw_run":
+                continue
+            it["payload"] = None
+            if it["status"] == "approved":
+                self._set_status(it, "viewed", "settings", "processing settings changed; approval withdrawn")
+            elif it["status"] == "processed":
+                self._set_status(it, "viewed", "settings", "processing settings changed; process again")
+        self._save()
+        return settings
+
+    def _was_previewed(self, it: dict[str, Any]) -> bool:
+        return any(h["item"] == it["id"] and h["event"] == "preview" for h in self.data["history"])
+
     def _set_status(self, it: dict[str, Any], status: str, event: str, detail: str = "") -> None:
         old = it["status"]
         it["status"] = status
@@ -299,11 +352,15 @@ class StagingImport:
         return out
 
     def process(self, item_id: str) -> dict[str, Any]:
-        """Prepare the proposed data for an item and mark it ``processed``.
+        """Prepare the proposed data for an item and mark it ``processed``. Nothing is written to the master store.
 
-        For a legacy import this builds the proposed tables from the earlier analysis outputs and keeps them in the
-        staging folder. For plain raw items the checks above are repeated and nothing else is derived yet (calibration
-        and rupture processing are separate later releases). Nothing is written to the store.
+        A calibration item gets a raw PSD fit. For a legacy import, a run item gets the tables of the earlier analysis.
+        Otherwise a run item (``tether_formation``, ``oscillator``, or ``puppet`` dynamic/constant) is processed from raw
+        with that bead's own active calibration in the store: the full FE trace, and for puppet runs the cycle rows with
+        events and loading rates. A bead with no accepted calibration raises ``CalibrationMissing``; no other bead's or
+        session's calibration is used. A constant-force run also processes the same tether's earlier dynamic runs in
+        this import (the 9NT order), because its already-open fallback uses their branch templates; those runs are
+        listed in the payload as ``template_runs``.
         """
         it = self._item(item_id)
         self._guard_not_committed(it)
@@ -327,7 +384,74 @@ class StagingImport:
             return self._build_calibration_payload(it, lg)
         if lg is not None and it["bead"]:
             return self._build_legacy_payload(it, lg)
+        if it["kind"] == "run":
+            return self._build_raw_run_payload(it)
         return {"kind": "none"}
+
+    def _session_calibration(self, bead: str) -> tuple[Session, dict[str, Any]]:
+        """This import's session in the store and ``bead``'s own active calibration (``CalibrationMissing`` if none)."""
+        label = self.session_label
+        if label not in self.db.list_sessions():
+            raise CalibrationMissing(
+                f"Session {label!r} is not in the store yet, so {bead} has no accepted calibration. Approve and commit "
+                f"{bead}'s own calibration first; calibrations are never borrowed from another bead or session.")
+        sess = self.db.session(label)
+        if Path(sess.raw_root).resolve() != self.raw_dir.resolve():
+            raise StagingError(f"Session {label!r} references raw root {str(sess.raw_root)!r}, not {str(self.raw_dir)!r}.")
+        return sess, sess.active_calibration(bead)
+
+    def _build_raw_run_payload(self, it: dict[str, Any]) -> dict[str, Any]:
+        etype, esub = self._effective(it)
+        if etype is None:
+            return {"kind": "none", "detail": "run type not decided yet"}
+        if etype not in proc.RUN_TYPES_PROCESSED:
+            return {"kind": "none", "detail": f"run type {etype!r} is not processed into an FE trace"}
+        if etype == "puppet" and esub is None:
+            return {"kind": "none", "detail": "puppet run with no subtype yet"}
+        if not it["bead"]:
+            return {"kind": "none", "detail": "no bead yet"}
+        sess, calrec = self._session_calibration(it["bead"])
+        settings = self.processing_settings
+        processor = proc.RunProcessor(self.session_label, self.raw_dir, settings)
+        templates: list[str] = []
+        sources = proc.source_hashes(self.raw_dir, it["files"]["dat"])
+        if etype == "puppet" and esub == "constant":
+            for other in sorted(self.data["items"], key=_run_order):
+                if other is it or other["kind"] != "run" or other["bead"] != it["bead"] or other["tether"] != it["tether"]:
+                    continue
+                if _run_order(other) >= _run_order(it) or self._effective(other) != ("puppet", "dynamic"):
+                    continue
+                changed = self.changed_files(other["id"])
+                if changed:
+                    raise StagedFileChanged(f"{other['id']!r} (template run for {it['id']!r}) changed since the scan: {', '.join(changed)}.")
+                processor.process(other["bead"], other["files"]["dat"], calrec, "puppet", "dynamic")
+                templates.append(other["id"])
+                sources.update(proc.source_hashes(self.raw_dir, other["files"]["dat"]))
+        res = processor.process(it["bead"], it["files"]["dat"], calrec, etype, esub)
+        pdir = self.dir / "payloads" / _slug(it["id"])
+        if pdir.exists():
+            shutil.rmtree(pdir)
+        pdir.mkdir(parents=True)
+        write_parquet(res.fe, pdir / "fe.parquet")
+        cyc = res.cycles_frame()
+        if len(cyc):
+            write_parquet(cyc, pdir / "cycles.parquet")
+        meta_row = proc.flatten_meta(res.meta)
+        meta_row.update(cal_version=calrec.get("cal_version"), run_type=etype, run_subtype=esub,
+                        template_runs=json.dumps(templates), import_id=self.import_id)
+        write_parquet(pd.DataFrame([meta_row]), pdir / "meta.parquet")
+        (pdir / "meta.json").write_text(res.meta_json())
+        n_ev = int(sum(1 for r in res.cycles if r["event"]))
+        flag = res.meta["cal_flag"]
+        calib = {"bead": it["bead"], "cal_version": calrec.get("cal_version"), "k_per_mw_clean": res.meta["k_per_mw_track1"],
+                 "cal_flag": flag, "file": res.meta["cal_file"]}
+        label = etype + (f"/{esub}" if esub else "")
+        return {"kind": "raw_run", "dir": str(pdir.relative_to(self.dir)), "run_type": etype, "run_subtype": esub,
+                "rows": {"fe": int(len(res.fe)), "cycles": int(len(cyc))}, "n_events": n_ev, "calibration": calib,
+                "cal_flag": flag, "settings": settings.as_record(), "template_runs": templates, "sources": sources,
+                "detail": f"{label}: {len(res.fe)} FE rows, {len(cyc)} cycles, {n_ev} events; calibration {it['bead']} "
+                          f"{calrec.get('cal_version')} (k/mW = {res.meta['k_per_mw_track1']:.4e})"
+                          + (f"; cal_flag: {flag}" if flag else "")}
 
     def _fit_into(self, it: dict[str, Any], folder: Path) -> dict[str, Any]:
         """Run the raw PSD fit for a calibration item and write record, arrays and the PSD-fit PNG into ``folder``."""
@@ -472,7 +596,7 @@ class StagingImport:
         """Mark an item as approved for the next commit. The item must have been viewed, and uncertain types need a label."""
         it = self._item(item_id)
         self._guard_not_committed(it)
-        if it["status"] == "pending":
+        if it["status"] == "pending" or not self._was_previewed(it):
             raise StagingError(f"{item_id!r} has not been viewed yet. Preview it before approving.")
         etype, esub = self._effective(it)
         if etype is None:
@@ -546,7 +670,10 @@ class StagingImport:
         label = self.session_label
         for it in chosen:
             if it["payload"] is None:  # build the proposal now if the item was approved without a process step
-                it["payload"] = self._build_payload(it)
+                if it["kind"] == "run" and self._legacy_source() is None:
+                    it["payload"] = {"kind": "none", "detail": "not processed; committed as a raw-file reference only"}
+                else:
+                    it["payload"] = self._build_payload(it)
             if it["kind"] == "calibration" and it["payload"]["kind"] not in ("raw_calibration", "legacy_calibration"):
                 raise StagingError(f"{it['id']!r}: no calibration to commit ({it['payload'].get('detail', 'no fit')}). "
                                    "Reject or skip it, or fix the file and scan again.")
@@ -568,6 +695,8 @@ class StagingImport:
                 cal_items.append(it)  # a calibration may be fitted again: it becomes a new version of that bead
                 if in_inventory:
                     continue
+            elif in_inventory and it["payload"]["kind"] == "raw_run":
+                continue  # processed again from raw: the new version replaces this run's tables, the inventory row stays
             elif in_inventory:
                 raise StagingError(f"{it['id']!r} is already in session {label!r}.")
             flags = list(it["flags"])
@@ -579,7 +708,19 @@ class StagingImport:
                 "params_rel": it["files"].get("params"),
                 "mode_code": (it["params"] or {}).get("mode_code") if it["params"] else None,
                 "flags": "; ".join(flags), "import_id": self.import_id, "committed": _now()})
-        run_items = [it for it in chosen if it["payload"]["kind"] == "legacy_run"]
+        run_items = [it for it in chosen if it["payload"]["kind"] in ("legacy_run", "raw_run")]
+        cal_beads = {it["bead"] for it in cal_items}
+        for it in run_items:
+            if it["payload"]["kind"] != "raw_run":
+                continue
+            if it["bead"] in cal_beads:
+                raise StagingError(f"{it['id']!r} cannot be committed together with a new {it['bead']} calibration. "
+                                   "Commit the calibration first, then process the run with it.")
+            want = it["payload"]["calibration"]["cal_version"]
+            have = sess.active_calibration_version(it["bead"]) if sess is not None else None
+            if have != want:
+                raise StagingError(f"{it['id']!r} was processed with {it['bead']} calibration {want}, but the active one is "
+                                   f"{have}. Process it again before committing.")
         rel_files = sorted({rel for it in chosen for rel in it["files"].values()})
         # ---- writes
         if sess is None:
@@ -622,35 +763,73 @@ class StagingImport:
 
     def _write_version(self, sess: Session, run_items: list[dict[str, Any]], notes: str) -> str:
         cycles, metas, tables = [], [], {}
+        raw_items = sorted((it for it in run_items if it["payload"]["kind"] == "raw_run"), key=_run_order)
+        legacy_items = [it for it in run_items if it["payload"]["kind"] == "legacy_run"]
+        replaced = {(it["bead"], it["run"]) for it in raw_items}
         prev = sess.active_version()
+        runs_replaced: set[str] = set()
         if prev is not None:  # a new version carries forward everything already in the active one
             info = sess.processing_info(prev)
             for t in info["tables"]:
                 df = sess.read_table(t["name"], prev)
-                if t["name"] == "cycles":
-                    cycles.append(df)
-                elif t["name"] == "runs_meta":
-                    metas.append(df)
+                if t["name"] in ("cycles", "runs_meta"):
+                    if replaced and {"bead", "run"} <= set(df.columns):
+                        keep = ~pd.Series(list(zip(df["bead"], df["run"])), index=df.index).isin(replaced)
+                        runs_replaced |= {f"{b}/{r}" for b, r in zip(df.loc[~keep, "bead"], df.loc[~keep, "run"])}
+                        df = df[keep]
+                    (cycles if t["name"] == "cycles" else metas).append(df)
+                elif t["name"] in ("rupture_table", "run_summary"):
+                    continue  # rebuilt below from the full cycle table
                 else:
                     tables[t["name"]] = df
         sources: dict[str, str] = {}
-        for it in run_items:
+        calib: dict[str, Any] = {}
+        templates: dict[str, list[str]] = {}
+        for it in legacy_items + raw_items:
             pdir = self.dir / it["payload"]["dir"]
             sources.update(it["payload"].get("sources", {}))
+            if it["payload"]["kind"] == "raw_run":
+                c = it["payload"]["calibration"]
+                calib[it["bead"]] = {"cal_version": c["cal_version"], "k_per_mw_clean": c["k_per_mw_clean"],
+                                     "cal_flag": c["cal_flag"], "file": c["file"]}
+                if it["payload"].get("template_runs"):
+                    templates[it["id"]] = it["payload"]["template_runs"]
             if (pdir / "fe.parquet").is_file():
-                tables[f"fe/{it['bead']}_{it['run']}"] = read_parquet(pdir / "fe.parquet")
+                tables[proc.fe_table_name(it["bead"], it["run"]) if it["payload"]["kind"] == "raw_run"
+                       else f"fe/{it['bead']}_{it['run']}"] = read_parquet(pdir / "fe.parquet")
             if (pdir / "cycles.parquet").is_file():
                 cycles.append(read_parquet(pdir / "cycles.parquet"))
             if (pdir / "meta.parquet").is_file():
                 metas.append(read_parquet(pdir / "meta.parquet"))
-        if cycles:
-            tables["cycles"] = pd.concat(cycles, ignore_index=True)
-        if metas:
-            tables["runs_meta"] = pd.concat(metas, ignore_index=True)
-        params = {
-            "source": "legacy_import", "recomputed": False, "import_id": self.import_id,
-            "legacy_root": self.data["legacy"]["root"], "carried_forward_from": prev,
-            "runs_added": [i["id"] for i in run_items], "source_sha256": sources,
-            "note": "Tables were read from the earlier script-based analysis and not recomputed.",
+        all_cycles = _concat_rows(cycles)
+        if all_cycles is not None:
+            tables["cycles"] = all_cycles
+        all_meta = _concat_rows(metas)
+        if all_meta is not None:
+            tables["runs_meta"] = all_meta
+        params: dict[str, Any] = {
+            "import_id": self.import_id, "carried_forward_from": prev,
+            "runs_added": [i["id"] for i in legacy_items + raw_items], "source_sha256": sources,
         }
+        if raw_items:
+            if all_cycles is not None and len(all_cycles):
+                table, summary = proc.build_rupture_tables(all_cycles, self.session_label)
+                tables["rupture_table"] = table
+                tables["run_summary"] = summary
+            settings = {json.dumps(i["payload"]["settings"], sort_keys=True) for i in raw_items}
+            if len(settings) != 1:
+                raise StagingError("The runs in this commit were processed with different settings. Process them again.")
+            params.update({
+                "source": "raw_processing" if not legacy_items else "legacy_import+raw_processing",
+                "recomputed": True, "method": proc.METHOD, "settings": json.loads(settings.pop()),
+                "calibration": calib, "runs_replaced": sorted(runs_replaced), "template_runs": templates,
+                "note": "FE traces, events and loading rates were computed from raw with each bead's own active calibration.",
+            })
+            if legacy_items:
+                params["legacy_root"] = self.data["legacy"]["root"]
+        else:
+            params.update({
+                "source": "legacy_import", "recomputed": False, "legacy_root": self.data["legacy"]["root"],
+                "note": "Tables were read from the earlier script-based analysis and not recomputed.",
+            })
         return sess.new_processing_version(params, tables, notes=notes or f"import {self.import_id}")

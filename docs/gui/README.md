@@ -197,3 +197,102 @@ notch) shaded, a residual panel, and k, k/mW, fc, power, the equipartition ratio
 
 The real-folder test (`OTC_LEGACY_9NT_ROOT`) also refits 12/02 Bead_2 and 11/19 Beads 1-6 from raw and checks them
 against the stored CSVs (k within 1e-6, k/mW within 1e-9, fc within 0.01 Hz, power 101.3 mW, flag on 11/19 Bead_2 only).
+
+## Processing from raw (PR 4)
+
+`optical_trap_gui.core.processing` holds the 9NT `rupture_pipeline.py` / `build_results.py` logic, moved into the
+package with no behaviour change. It computes, for one run and that bead's own active calibration:
+
+- the **full** force-extension trace, one row per raw frame (`time_s`, `cycle`, `segment`, `phase`, `voltage_v`,
+  `power_mw`, `k_eff_pn_per_nm`, `trap1_nm`, `force_ref_nm`, `force_pN`, `extension_nm_raw`, `extension_nm`, `valid`,
+  `k_per_mw_track1`, `cal_flag`, plus `session`, `bead`, `tether`, `run`), for every run type the toolbox supports:
+  `tether_formation` (mode 1, labelled with the tidy tether-detection helpers, force zero `measure_ref`), `oscillator`
+  (mode 2, tidy oscillator labelling, force zero `high_hold_tail`), and `puppet` `dynamic` / `constant` (mode 3, read
+  with `read_puppet`, force zero = mean trap-1 position over the last 2.0 s of the high-voltage hold that starts each
+  cycle). Calibration files (mode 0) stay on the PR 3 calibration path. Per-sample stiffness is the bead's k per mW
+  times the run's own per-sample power, and is checked against `apply_k_per_mw`;
+- for puppet runs, one cycle row per pull with the detected event, the rupture force (mean force over samples
+  [ev-16, ev-2)), and the **measured** loading rate: a linear fit of force against time over the last `lr_dF_pn`
+  (2.0 pN) of rise before the event, ending two samples before it. The commanded rate is only the grouping label
+  (`commanded_rate_param`) and is never used as a loading rate. Pulls without an event are classified `already_open`
+  or zipped (`no_event`, censored at the cycle maximum) from the run's zipped/open branch templates;
+- per session, the rupture table (the published 9NT columns plus QC flags) and the per-run summary.
+
+A bead only uses its own calibration: processing looks it up with `Session.active_calibration(bead)`, which raises
+`CalibrationMissing`, and refuses a record whose bead or session differs or whose file names another bead (for example
+`Bead1_Cal100mw.dat` for `Bead_2`). The calibration's `cal_flag` is copied to every FE and cycle row, so a flagged but
+approved calibration can be processed and its rows stay marked.
+
+### Settings
+
+`ProcessingSettings` holds every detection and loading-rate parameter, with the values the stored 9NT tables were made
+with, and is recorded in `processing.json` of each version:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `det_drop_pn` / `det_rise_nm` | 1.5 pN / 20 nm | force drop and extension rise against the pre-window fit, in both post windows |
+| `det_windows` | `{100: (100,3,30), 1000: (60,3,20), 4000: (30,2,12), 10000: (20,2,8), "constant": (60,3,20)}` | (pre, gap, post) samples per commanded rate; a rate without a window is refused |
+| `det_min_force_pn` / `det_min_force_frac` | 1.5 pN / 0.5 | pre-window force level |
+| `taut_margin_nm` | 200 nm | taut gate: pre-event extension at least the 7.2 V plateau minus this |
+| `det_min_extension_nm`, `det_min_extension_by_key` | off | optional absolute floor, globally or per `(bead, tether)` (for example 3250 nm for Bead_3 tether2); off so the stored tables reproduce |
+| `lr_dF_pn` / `lr_smooth` / `lr_min_samples` | 2.0 pN / 15 / 15 | loading-rate window |
+| `det2_min_force_pn` | 3.0 pN | constant runs, second fast-window pass |
+
+`scan --det-setting KEY=VALUE` and `scan --det-min-extension Bead_3:tether2=3250` set them for an import;
+`StagingImport.set_processing_settings` changes them later and withdraws proposals built with the old values.
+
+### Staging, versions and order
+
+`process` on a run item of a raw import builds the FE trace, cycle rows and run meta in the staging folder
+(`payloads/<item>/fe.parquet`, `cycles.parquet`, `meta.parquet`, `meta.json`) and does not touch the master store. The
+session and that bead's calibration must already be committed (commit the calibration items first). An item still has
+to be previewed before it can be approved, even after `process`. A run approved without a process step is committed as
+a raw-file reference only, as in PR 2.
+
+`commit` writes the approved runs as a new immutable processing version (`source: raw_processing`, `recomputed: true`,
+the settings, each bead's calibration version and k per mW, and the SHA-256 of every raw file read). Earlier versions
+are never changed. The tables of the active version are carried forward; a run processed again (for example after a new
+calibration version, from a new scan of the same folder) replaces its own FE, cycle and meta rows, and the version lists
+it under `runs_replaced`. The rupture table and run summary are rebuilt from the full cycle table. A run processed with a
+calibration that is no longer the active one is refused at commit. Tables: `fe/<bead>_<run>`, `cycles` (the scripts'
+`_all_cycles_raw`, full precision), `runs_meta`, `rupture_table`, `run_summary`.
+
+Constant-force runs fall back on the zipped/open branch templates of the same tether's dynamic runs that come before
+them in the scripts' order (bead folder, then `<stem>_params.dat`). `process` therefore also processes those dynamic
+runs from the same import and records them as `template_runs` in the payload and the version.
+
+### Command line
+
+```
+python -m optical_trap_gui.cli process IMPORT_ID Bead_2/tether1_ppt_1000          # proposal in staging
+python -m optical_trap_gui.cli cycles --session 2026-12-02 [--table cycles|rupture_table|run_summary] [--out t.csv --rounded]
+python -m optical_trap_gui.cli qc-plot --session 2026-12-02 --bead Bead_2 --run tether1_ppt_1000 --cycle 3 --out-dir qc/
+```
+
+QC figures are drawn on demand from the stored FE trace and cycle row (force and extension against time, force against
+extension, search window, event, rupture-force window, hold start); none are written to the store. `--out-dir` receives
+them at each cycle's `qc_plot` path, the same relative path the scripts used.
+
+### What is not settled here
+
+Constant-force runs get the same event detection and the lifetime columns the script already wrote in the same pass,
+so the 11/19 table can be compared. Lifetime policy (hold start, lifetimes only for holds that ruptured, events before
+hold start, the 12/02 constant-force fixes) is PR 5; censored lifetimes are not analysed. The trace-inspection and
+processing screens are PR 8 and call this API.
+
+### Regression
+
+With `OTC_LEGACY_9NT_ROOT` set, `tests/gui/test_real_folder.py` processes the 2026-11-19 and 2026-12-02 raw folders
+through scan, process, approve and commit, and compares `cycles` with `_all_cycles_raw.csv`, `rupture_table` and
+`run_summary` (written with `%.4g`) with `rupture_table_9NT.csv` and `rupture_summary_by_run_9NT.csv`, every FE trace
+(`%.5g`) with `fe_data/*_fe.csv.gz`, and every run meta with `fe_data/*_meta.json`, byte for byte. The calibration
+records are the stored per-bead CSVs (11/19 Bead_2's flag text from the combined per-session CSV).
+
+The full-precision `loading_rate_pn_s` and `lr_r2` come from `numpy.polyfit`, whose last bits depend on the BLAS bundled
+with numpy. The stored tables were made with a numpy whose BLAS gives the same bits as numpy 2.5 / Python 3.13 here;
+under Python 3.10 (numpy 2.2.6, the newest numpy for 3.10) the original script itself gives values that differ in the
+last bits (at most about 3e-12 relative). So the exact full-precision comparison with the stored `_all_cycles_raw.csv`
+runs on Python 3.11 and later and is skipped on 3.10 with that reason stated; no tolerance is used anywhere. On every
+Python, a separate test runs the original `rupture_pipeline.py` from the session's `scripts/` folder on the same machine and
+requires the port's cycle table, FE traces and run meta to be byte-identical to its output. Every other exact check
+(rounded tables, FE traces, meta files) also runs on 3.10.
