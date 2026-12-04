@@ -39,3 +39,34 @@ def test_real_1119_keeps_cal_flag_on_bead_2_only(db):
     assert cal.loc["Bead_2", "cal_flag"] and not cal.drop(index="Bead_2")["cal_flag"].astype(bool).any()
     src = pd.read_csv(base / "session_aware_outputs" / "results" / "_all_cycles_raw.csv", low_memory=False)
     assert len(s.read_table("cycles")) == len(src)
+
+
+# ---------------------------------------------------------------- calibration from raw (issue #48)
+CAL_TOL = {"k_pn_nm_clean": 1e-6, "k_per_mw_clean": 1e-9, "fc_clean_hz": 0.01}
+
+
+def _cal_cases():
+    if not ROOT:
+        return []
+    base = Path(ROOT)
+    out = []
+    c12 = base / "2026_12_02_9Zipper_unzipping"
+    for r in pd.read_csv(c12 / "calibration" / "calibration_track1_per_bead_2026_12_02.csv").to_dict("records"):
+        out.append(pytest.param("2026-12-02", c12 / "raw", r, id=f"2026-12-02-{r['bead']}"))
+    c19 = base / "2026_11_19_9Zipper_unzipping"
+    for r in pd.read_csv(c19 / "calibration" / "calibration_track1_per_bead.csv").to_dict("records"):
+        out.append(pytest.param("2026-11-19", c19 / "raw", r, id=f"2026-11-19-{r['bead']}"))
+    return out
+
+
+@pytest.mark.parametrize("session,raw,expected", _cal_cases())
+def test_real_calibration_reproduces_the_csv(session, raw, expected):
+    from optical_trap_gui.core.calibration import calibrate_bead
+
+    rec = calibrate_bead(session, expected["bead"], raw, expected["file"]).record
+    assert rec["power_mw"] == 101.3 == expected["power_mw"]
+    for key, tol in CAL_TOL.items():
+        assert abs(rec[key] - expected[key]) <= tol, (key, rec[key], expected[key])
+    assert rec["n_sentinel_frames"] == expected["n_sentinel_frames"]
+    # default thresholds flag only 11/19 Bead 2 (two sentinel frames)
+    assert bool(rec["cal_flag"]) == (session == "2026-11-19" and expected["bead"] == "Bead_2"), rec["cal_flag"]

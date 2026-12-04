@@ -37,7 +37,7 @@ def test_full_cli_flow(capsys, env):
     assert run(base, "approve", "i1", "Bead_2/tether1_ppt_100") == 0
     assert run(base, "approve", "i1", "Bead_2/tether1_mystery") == 2
     assert "uncertain run type" in capsys.readouterr().err
-    assert run(base, "label-type", "i1", "Bead_2/tether1_mystery", "step_voltage") == 0
+    assert run(base, "label-type", "i1", "Bead_2/tether1_mystery", "step_voltage") == 0  # PR #47 alias
     assert run(base, "approve", "i1", "Bead_2/tether1_mystery") == 0
     assert run(base, "reject", "i1", "Bead_2/tether1_mystery", "--reason", "noisy") == 0
     assert run(base, "skip", "i1", "Bead_2/tether1_target", "--reason", "later") == 0

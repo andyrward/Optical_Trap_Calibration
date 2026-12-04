@@ -46,7 +46,9 @@ The code only reads and writes the local folder. It never calls Dropbox. One use
   sessions/<session>/
     session.json                label, date, notes, import time, raw_root (and any remap history)
     raw_manifest.csv            relative path, size, SHA-256 and original absolute path of every raw file
-    calibration/                reserved for a later release
+    calibration/calibration.parquet  versioned per-bead calibration records (v001, v002 ...; newest is active)
+    calibration/figures/<bead>_<v>.png  PSD-fit figure for each version (read-only)
+    calibration/psd/<bead>_<v>.parquet  averaged PSD, fit and fit-window mask behind the figure (read-only)
     processing/v001/, v002/ ... immutable processing versions (Parquet tables plus processing.json)
     processing/active.json      names the active version
     edits/edits.parquet         append-only exclusions and overrides, each with a required reason
@@ -106,12 +108,13 @@ not touched. A raw file that changed after the scan is refused at approve and at
 ```
 python -m optical_trap_gui.cli --db <db_root> scan --raw-dir <folder> --session 2026-12-02 [--create-db]
 python -m optical_trap_gui.cli list <import_id> [--status pending]
-python -m optical_trap_gui.cli preview <import_id> <item> [<item> ...]
+python -m optical_trap_gui.cli preview <import_id> <item> [<item> ...] [--plot [--plot-dir DIR] [--open]]
 python -m optical_trap_gui.cli process <import_id> <item> ...
-python -m optical_trap_gui.cli label-type <import_id> <item> dynamic --commanded-rate 100
+python -m optical_trap_gui.cli label-type <import_id> <item> puppet --subtype dynamic --commanded-rate 100
 python -m optical_trap_gui.cli approve <import_id> <item> ...
 python -m optical_trap_gui.cli reject|skip <import_id> <item> ... --reason "why"
 python -m optical_trap_gui.cli commit <import_id> [<item> ...]
+python -m optical_trap_gui.cli calibration --session 2026-12-02 --bead Bead_2 [--plot-out fit.png]
 ```
 
 Items are named `<bead>/<file stem>`, for example `Bead_2/tether1_ppt_100`. `--db` can be left out when `OTC_DB_ROOT`
@@ -129,12 +132,17 @@ the later screens (PR 7 and PR 8) will call.
 | Params | Suggested type |
 | --- | --- |
 | a single `0` | `calibration` |
-| first line all `1` | `step_voltage` (the `_target` and `_NT` runs) |
-| first line all `3`, measurement step (row 3) holds 0.5 s or less | `dynamic`, with the commanded rate from row 3, column 3 |
-| first line all `3`, measurement step holds 1 s or more | `constant` |
+| first line all `1` | `tether_formation` (the `_target` and `_NT` runs) |
+| first line all `2` | `oscillator` |
+| first line all `3`, measurement step (row 3) holds 0.5 s or less | `puppet`, subtype `dynamic`, with the commanded rate from row 3, column 3 |
+| first line all `3`, measurement step holds 1 s or more | `puppet`, subtype `constant` |
+
+  The names follow the toolbox modes (0 calibration, 1 tether formation, 2 oscillator, 3 puppet). The PR 2 names are
+  read as aliases: `step_voltage` is `tether_formation`, and `dynamic` / `constant` are `puppet` with that subtype.
+  Old `staging.json` files and inventory tables are normalized when read; nothing on disk is rewritten.
 
   Anything else, a missing or unreadable params file, a hold between 0.5 s and 1 s, or a file name that contradicts the
-  params is marked uncertain and has to be labelled with `label-type` before it can be approved.
+  params is marked uncertain (a puppet hold between 0.5 s and 1 s gets no subtype) and has to be labelled with `label-type` before it can be approved.
 
 ### Legacy conversion
 
@@ -155,3 +163,37 @@ To check the real 9NT folders locally, set `OTC_LEGACY_9NT_ROOT` to the folder h
 `Session.read_calibration` / `append_calibration` (calibration records keyed by session and bead). Existing records are
 never overwritten. The catalog gained `inventory` and `calibrations` tables. A catalog built by PR 1 is rebuilt
 automatically the first time the database is opened.
+
+## Calibration from raw (PR 3)
+
+Processing a staged calibration file fits it the same way as `cal_session.py`: track 1, x = (col1 + col3)/2 in nm,
+sentinel frames (-30.27) interpolated, the toolbox `compute_averaged_psd` and `fit_aliased_psd` (64 blocks, 20 Hz
+cutoff, 90-120 Hz notch), k = 2 pi gamma fc, k/mW from the calibration `_Voltage.dat`, and the equipartition check
+kBT / var(x) with kBT = 4.114 pN nm. A bead only ever uses its own calibration: `Session.active_calibration(bead)` raises
+`CalibrationMissing` instead of borrowing another bead's.
+
+Flags are settings, recorded with every result (`setting_*` columns) and changeable per scan with
+`scan --cal-setting KEY=VALUE`:
+
+| Setting | Default | Flag when |
+| --- | --- | --- |
+| `max_rms_log10` | 0.25 | residual rms of log10(data/fit) is above it |
+| `equipartition_min` / `equipartition_max` | 0.90 / 1.10 | equipartition/PSD ratio is outside the range |
+| `max_sentinel_frames` | 0 | more sentinel frames were interpolated |
+| `gamma_lower_bound` | 1e-6 | the fitted gamma sits on its lower bound |
+
+A flagged calibration can still be approved; approving it is the sign-off, the log records it, and the flag stays on the
+record. Re-calibrating a bead adds a new version (`v002` ...) and never changes the old one. A legacy CSV row is
+committed as `v001` with its values unchanged, plus a raw refit figure for viewing (its caption says so).
+
+### PSD-fit figure
+
+Every processed calibration item writes `psd_fit.png` next to its payload in staging, and the committed version keeps
+a read-only copy under `calibration/figures/`. The figure shows the averaged PSD (and the raw PSD when sentinels were
+interpolated) with the fitted aliased Lorentzian, fc as a dashed line, the excluded regions (below the cutoff and the
+notch) shaded, a residual panel, and k, k/mW, fc, power, the equipartition ratio, the residual rms and the flag reasons.
+`preview --plot` writes it without changing the item's status; `calibration --plot-out` copies a stored one.
+`StagingImport.figure_path(item)` and `Session.calibration_figure(bead, version)` give the paths the PR 7 screen will show.
+
+The real-folder test (`OTC_LEGACY_9NT_ROOT`) also refits 12/02 Bead_2 and 11/19 Beads 1-6 from raw and checks them
+against the stored CSVs (k within 1e-6, k/mW within 1e-9, fc within 0.01 Hz, power 101.3 mW, flag on 11/19 Bead_2 only).

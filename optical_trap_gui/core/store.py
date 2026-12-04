@@ -45,7 +45,7 @@ _VERSION_RE = re.compile(r"^v(\d{3,})$")
 INVENTORY_DTYPES = {
     "session": "object", "kind": "object", "bead": "object", "tether": "object", "run": "object",
     "run_type": "object", "commanded_rate": "float64", "dat_rel": "object", "voltage_rel": "object",
-    "params_rel": "object", "mode_code": "Int64", "flags": "object", "import_id": "object", "committed": "object",
+    "params_rel": "object", "run_subtype": "object", "mode_code": "Int64", "flags": "object", "import_id": "object", "committed": "object",
 }
 
 ALLOWED_EDIT_ACTIONS = (
@@ -76,6 +76,35 @@ _ACTION_MIN_LEVEL = {
 
 # migrations[n] upgrades a database from schema n to n + 1. There is only schema 1 so far.
 MIGRATIONS: dict[int, Callable[[Path], None]] = {}
+
+
+class CalibrationMissing(LookupError):
+    """No accepted calibration for this (session, bead). There is no fallback to another bead."""
+
+
+RUN_TYPE_ALIASES = {"step_voltage": ("tether_formation", None), "dynamic": ("puppet", "dynamic"),
+                    "constant": ("puppet", "constant")}
+
+
+def normalize_inventory_run_types(df: pd.DataFrame) -> pd.DataFrame:
+    """Read PR #47 names as the toolbox names: step_voltage is tether_formation; dynamic or constant is puppet + subtype."""
+    df = df.copy()
+    if "run_subtype" not in df.columns:
+        df["run_subtype"] = pd.Series([None] * len(df), dtype="object")
+    if "run_type" not in df.columns or df.empty:
+        return df
+    types, subs = [], []
+    for t, s in zip(df["run_type"], df["run_subtype"]):
+        t = None if t is None or (not isinstance(t, str) and pd.isna(t)) else t
+        s = None if s is None or (not isinstance(s, str) and pd.isna(s)) else s
+        if t in RUN_TYPE_ALIASES:
+            t, alias_sub = RUN_TYPE_ALIASES[t]
+            s = s or alias_sub
+        types.append(t)
+        subs.append(s)
+    df["run_type"] = pd.Series(types, index=df.index, dtype="object")
+    df["run_subtype"] = pd.Series(subs, index=df.index, dtype="object")
+    return df
 
 
 class EditError(ValueError):
@@ -334,13 +363,14 @@ class Database:
         PRIMARY KEY (session, edit_id));
     CREATE TABLE inventory (
         session TEXT NOT NULL REFERENCES sessions(session), kind TEXT NOT NULL, bead TEXT NOT NULL,
-        tether TEXT NOT NULL, run TEXT NOT NULL, run_type TEXT, commanded_rate REAL, dat_rel TEXT,
+        tether TEXT NOT NULL, run TEXT NOT NULL, run_type TEXT, run_subtype TEXT, commanded_rate REAL, dat_rel TEXT,
         flags TEXT, import_id TEXT, PRIMARY KEY (session, kind, bead, tether, run));
     CREATE TABLE calibrations (
-        session TEXT NOT NULL REFERENCES sessions(session), bead TEXT NOT NULL, cal_flag TEXT,
-        PRIMARY KEY (session, bead));
+        session TEXT NOT NULL REFERENCES sessions(session), bead TEXT NOT NULL, cal_version TEXT NOT NULL,
+        cal_flag TEXT, k_per_mw REAL, fc_hz REAL, source TEXT, figure_rel TEXT, is_active INTEGER,
+        PRIMARY KEY (session, bead, cal_version));
     """
-    CATALOG_LAYOUT = "2"
+    CATALOG_LAYOUT = "3"
 
     def rebuild_catalog(self) -> None:
         """Delete and rebuild ``catalog.sqlite`` from the session folders. Nothing else is touched."""
@@ -396,15 +426,27 @@ class Database:
             )
             inv = s.read_inventory()
             con.executemany(
-                "INSERT INTO inventory VALUES (?,?,?,?,?,?,?,?,?,?)",
-                [(label, r.kind, r.bead, r.tether, r.run, r.run_type,
+                "INSERT INTO inventory VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                [(label, r.kind, r.bead, r.tether, r.run, r.run_type, r.run_subtype,
                   None if pd.isna(r.commanded_rate) else float(r.commanded_rate), r.dat_rel, r.flags, r.import_id)
                  for r in inv.itertuples()],
             )
             cal = s.read_calibration()
+            active = {b: s.active_calibration_version(b) for b in cal["bead"].unique()}
+
+            def _f(row, col):
+                v = row.get(col)
+                return None if v is None or pd.isna(v) else float(v)
+
+            def _s(row, col):
+                v = row.get(col)
+                return "" if v is None or (not isinstance(v, str) and pd.isna(v)) else str(v)
+
             con.executemany(
-                "INSERT INTO calibrations VALUES (?,?,?)",
-                [(label, r.bead, "" if pd.isna(r.cal_flag) else str(r.cal_flag)) for r in cal.itertuples()],
+                "INSERT INTO calibrations VALUES (?,?,?,?,?,?,?,?,?)",
+                [(label, r["bead"], r["cal_version"], _s(r, "cal_flag"), _f(r, "k_per_mw_clean"), _f(r, "fc_clean_hz"),
+                  _s(r, "source"), _s(r, "figure_rel"), int(active.get(r["bead"]) == r["cal_version"]))
+                 for r in cal.to_dict("records")],
             )
             con.commit()
         finally:
@@ -504,14 +546,95 @@ class Session:
         """Committed runs and calibration files, one row per (session, kind, bead, tether, run)."""
         if not self.inventory_path.is_file():
             return pd.DataFrame({c: pd.Series(dtype=d) for c, d in INVENTORY_DTYPES.items()})
-        return read_parquet(self.inventory_path)
+        return normalize_inventory_run_types(read_parquet(self.inventory_path))
 
     def read_calibration(self) -> pd.DataFrame:
-        """Calibration records keyed by (session, bead)."""
+        """Read all immutable calibration records, including per-bead versioned rows (`cal_version`)."""
         if not self.calibration_path.is_file():
             return pd.DataFrame({"session": pd.Series(dtype="object"), "bead": pd.Series(dtype="object"),
-                                 "cal_flag": pd.Series(dtype="object")})
-        return read_parquet(self.calibration_path)
+                                 "cal_version": pd.Series(dtype="object"), "cal_flag": pd.Series(dtype="object")})
+        df = read_parquet(self.calibration_path)
+        if "cal_version" not in df.columns:  # rows written by PR #47 are the first version of their bead
+            df.insert(2, "cal_version", "v001")
+        df["cal_version"] = df["cal_version"].fillna("v001").astype(str)
+        return df
+
+    def calibration_versions(self, bead: str) -> list[str]:
+        cal = self.read_calibration()
+        return sorted(cal.loc[cal["bead"] == bead, "cal_version"].tolist())
+
+    def active_calibration_version(self, bead: str) -> str | None:
+        """The newest committed version of this bead's calibration (versions are only ever added)."""
+        v = self.calibration_versions(bead)
+        return v[-1] if v else None
+
+    def active_calibration(self, bead: str) -> dict[str, Any]:
+        """This bead's own active calibration record. There is no fallback to another bead or session."""
+        v = self.active_calibration_version(bead)
+        if v is None:
+            have = sorted(self.read_calibration()["bead"].unique())
+            raise CalibrationMissing(
+                f"No accepted calibration for {self.label} {bead}. Calibrations are never borrowed from another bead "
+                f"(this session has: {', '.join(have) or 'none'}). Calibrate and approve {bead}'s own file first.")
+        cal = self.read_calibration()
+        row = cal[(cal["bead"] == bead) & (cal["cal_version"] == v)].iloc[0].to_dict()
+        return {k: (None if (not isinstance(x, str) and pd.isna(x)) else x) for k, x in row.items()}
+
+    def add_calibration_version(self, record: Mapping[str, Any], *, figure: str | Path | None = None,
+                                psd: pd.DataFrame | None = None) -> str:
+        """Append a new calibration version for ``record['bead']`` with its PSD-fit PNG and PSD arrays.
+
+        Earlier versions, figures and arrays are never changed. Returns the new version label.
+        """
+        bead = record.get("bead")
+        if not bead:
+            raise ValueError("A calibration record needs a bead.")
+        if record.get("session", self.label) != self.label:
+            raise ValueError(f"Calibration rows for a session other than {self.label!r} are refused.")
+        existing = self.calibration_versions(bead)
+        n = (int(_VERSION_RE.match(existing[-1]).group(1)) + 1) if existing else 1
+        version = f"v{n:03d}"
+        row = dict(record)
+        row["session"] = self.label
+        row["cal_version"] = version
+        cdir = self.dir / "calibration"
+        if figure is not None:
+            dest = cdir / "figures" / f"{bead}_{version}.png"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists():
+                raise FileExistsError(f"{dest} already exists; calibration figures are never overwritten.")
+            shutil.copyfile(figure, dest)
+            os.chmod(dest, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+            row["figure_rel"] = dest.relative_to(self.dir).as_posix()
+            row["figure_sha256"] = _sha256_bytes_of_file(dest)
+        if psd is not None:
+            dest = cdir / "psd" / f"{bead}_{version}.parquet"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists():
+                raise FileExistsError(f"{dest} already exists; calibration arrays are never overwritten.")
+            write_parquet(psd, dest)
+            os.chmod(dest, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+            row["psd_rel"] = dest.relative_to(self.dir).as_posix()
+        row["committed"] = _now()
+        cur = self.read_calibration() if self.calibration_path.is_file() else None
+        new = pd.DataFrame([row])
+        df = new if cur is None else pd.concat([cur, new], ignore_index=True)
+        if df.duplicated(["bead", "cal_version"]).any():
+            raise ValueError(f"Calibration {bead} {version} already exists.")
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_parquet(df, self.calibration_path)
+        self.db.refresh_catalog(self.label)
+        return version
+
+    def calibration_figure(self, bead: str, version: str | None = None) -> Path | None:
+        """Absolute path of a calibration version's PSD-fit PNG (the active version by default), or None."""
+        version = version or self.active_calibration_version(bead)
+        cal = self.read_calibration()
+        rows = cal[(cal["bead"] == bead) & (cal["cal_version"] == version)]
+        if rows.empty or "figure_rel" not in rows.columns:
+            return None
+        rel = rows.iloc[0]["figure_rel"]
+        return None if not isinstance(rel, str) or not rel else self.dir / rel
 
     def _append_keyed(self, path: Path, df: pd.DataFrame, keys: list[str], what: str) -> int:
         df = df.copy()
@@ -542,13 +665,19 @@ class Session:
         rows = rows[[c for c in INVENTORY_DTYPES if c in rows.columns]]
         self._append_keyed(self.inventory_path, rows, ["kind", "bead", "tether", "run"], "inventory")
 
-    def append_calibration(self, rows: pd.DataFrame) -> None:
+    def append_calibration(self, rows: pd.DataFrame) -> list[str]:
+        """Append calibration rows as new versions (one per bead). Nothing already recorded is changed."""
         if "bead" not in rows.columns:
             raise ValueError("Calibration records need a 'bead' column.")
-        rows = rows.copy()
-        if "cal_flag" not in rows.columns:
-            rows["cal_flag"] = ""
-        self._append_keyed(self.calibration_path, rows, ["bead"], "calibration")
+        if rows["bead"].duplicated().any():
+            raise ValueError("Duplicate bead in the calibration rows to add; add one version per bead at a time.")
+        out = []
+        for rec in rows.to_dict("records"):
+            rec.setdefault("cal_flag", "")
+            rec = {k: ("" if k == "cal_flag" and (v is None or (not isinstance(v, str) and pd.isna(v))) else v)
+                   for k, v in rec.items()}
+            out.append(self.add_calibration_version(rec))
+        return out
 
     def verify_raw(self, *, verify_hash: bool = True) -> pd.DataFrame:
         """Return the manifest with a ``status`` column: ok, missing, size_mismatch or hash_mismatch."""

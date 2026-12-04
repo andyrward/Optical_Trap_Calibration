@@ -36,10 +36,11 @@ def test_scan_lists_pending_items_and_does_not_touch_the_store(db, raw):
 def test_discovery_keys_and_types(imp):
     by = {i["id"]: i for i in imp.items()}
     d = by["Bead_2/tether1_ppt_1000"]
-    assert (d["bead"], d["tether"], d["run"], d["suggested_type"], d["commanded_rate"]) == (
-        "Bead_2", "tether1", "tether1_ppt_1000", "dynamic", 1000.0)
-    assert by["Bead_2/tether2_ppt_constant"]["suggested_type"] == "constant"
-    assert by["Bead_2/tether1_target"]["suggested_type"] == "step_voltage"
+    assert (d["bead"], d["tether"], d["run"], d["suggested_type"], d["suggested_subtype"], d["commanded_rate"]) == (
+        "Bead_2", "tether1", "tether1_ppt_1000", "puppet", "dynamic", 1000.0)
+    c = by["Bead_2/tether2_ppt_constant"]
+    assert (c["suggested_type"], c["suggested_subtype"]) == ("puppet", "constant")
+    assert by["Bead_2/tether1_target"]["suggested_type"] == "tether_formation"
     cal = by["Bead_1/cal100mw"]
     assert cal["kind"] == "calibration" and cal["tether"] == "" and not cal["type_uncertain"]
     mystery = by["Bead_2/tether1_mystery"]
@@ -77,7 +78,7 @@ def test_status_flow_and_history(imp):
     assert res["status"] == "viewed" and res["summary"]["dat"]["n_rows"] == 30
     assert imp.process(k)["status"] == "processed"
     assert imp.approve(k)["status"] == "approved"
-    assert imp.item(k)["run_type"] == "dynamic" and imp.item(k)["type_source"] == "params"
+    assert (imp.item(k)["run_type"], imp.item(k)["run_subtype"], imp.item(k)["type_source"]) == ("puppet", "dynamic", "params")
     events = [h["event"] for h in imp.history(k)]
     assert events == ["preview", "process", "approve"]
     assert imp.history(k)[0]["from"] == "pending" and imp.history(k)[0]["to"] == "viewed"
@@ -95,11 +96,17 @@ def test_uncertain_type_must_be_labelled_before_approval(imp):
         imp.label_run_type(k, "mystery")
     with pytest.raises(StagingError, match="commanded rate"):
         imp.label_run_type(k, "dynamic")
-    imp.label_run_type(k, "constant")
-    assert imp.approve(k)["run_type"] == "constant" and imp.item(k)["type_source"] == "manual"
-    # changing the label withdraws the approval
+    with pytest.raises(StagingError, match="subtype"):
+        imp.label_run_type(k, "puppet")
+    imp.label_run_type(k, "puppet", subtype="constant")
+    res = imp.approve(k)
+    assert (res["run_type"], res["run_subtype"], res["type_source"]) == ("puppet", "constant", "manual")
+    # changing the label withdraws the approval; the PR #47 name is accepted as an alias
     imp.label_run_type(k, "dynamic", commanded_rate=250)
-    assert imp.item(k)["status"] == "viewed" and imp.item(k)["commanded_rate"] == 250.0
+    it = imp.item(k)
+    assert (it["status"], it["run_type"], it["run_subtype"], it["commanded_rate"]) == ("viewed", "puppet", "dynamic", 250.0)
+    imp.label_run_type(k, "step_voltage")
+    assert (imp.item(k)["run_type"], imp.item(k)["run_subtype"]) == ("tether_formation", None)
 
 
 def test_reject_and_skip_need_a_reason_and_can_be_revisited(imp):
@@ -136,8 +143,8 @@ def test_commit_writes_only_approved_items_by_reference(db, raw, imp):
     inv = s.read_inventory()
     assert sorted(inv["run"]) == ["cal100mw", "tether1_ppt_100"]
     row = inv[inv["run"] == "tether1_ppt_100"].iloc[0]
-    assert (row["kind"], row["bead"], row["tether"], row["run_type"], row["commanded_rate"], row["mode_code"]) == (
-        "run", "Bead_2", "tether1", "dynamic", 100.0, 3)
+    assert (row["kind"], row["bead"], row["tether"], row["run_type"], row["run_subtype"], row["commanded_rate"],
+            row["mode_code"]) == ("run", "Bead_2", "tether1", "puppet", "dynamic", 100.0, 3)
     assert db.catalog_query("select count(*) n from inventory")[0]["n"] == 2
     assert [i["status"] for i in imp.items() if i["committed"]] == ["approved", "approved"]
     assert ids(imp, "skipped") == ["Bead_2/tether1_ppt_1000"]
@@ -214,13 +221,13 @@ def test_commit_refuses_a_different_raw_root_for_an_existing_session(db, raw, im
 
 
 def test_duplicate_run_in_session_is_refused(db, raw, imp):
-    for k in ("Bead_2/cal100mw",):
+    for k in ("Bead_2/tether1_target",):
         imp.preview(k)
         imp.approve(k)
     imp.commit()
     again = StagingImport.scan(db, raw, "2026-11-19", import_id="imp-again")
-    again.preview("Bead_2/cal100mw")
-    again.approve("Bead_2/cal100mw")
+    again.preview("Bead_2/tether1_target")
+    again.approve("Bead_2/tether1_target")
     with pytest.raises(StagingError, match="already in session"):
         again.commit()
 

@@ -1,4 +1,4 @@
-"""Command line for the staged import: scan, list, preview, process, label, approve, reject, skip, commit.
+"""Command line for the staged import (scan, list, preview, process, label, approve, reject, skip, commit) and calibrations.
 
 Run it as ``python -m optical_trap_gui.cli --help``. Every command that changes anything works on a staging import,
 and only ``commit`` writes to the master store.
@@ -7,12 +7,17 @@ and only ``commit`` writes to the master store.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
+import webbrowser
 from typing import Sequence
 
-from .core import Database, StagingImport, list_imports
+from pathlib import Path
+
+from .core import Database, StagingError, StagingImport, list_imports
 from .core import rawfiles as rf
+from .core.calibration import CalibrationSettings
 
 
 def _db(args: argparse.Namespace, *, create: bool = False) -> Database:
@@ -33,9 +38,24 @@ def _table(rows: list[dict], cols: Sequence[str]) -> str:
     return "\n".join([line({c: c for c in cols}), line({c: "-" * w[c] for c in cols})] + [line(r) for r in rows])
 
 
+def _type_label(it: dict) -> str:
+    if it["run_type"]:
+        return it["run_type"] + (f"/{it['run_subtype']}" if it.get("run_subtype") else "")
+    s = (it["suggested_type"] or "?") + (f"/{it['suggested_subtype']}" if it.get("suggested_subtype") else "")
+    return s + ("?" if it["type_uncertain"] else "")
+
+
+def _cal_setting(text: str) -> tuple[str, object]:
+    key, _, val = text.partition("=")
+    fields = {f.name: f.type for f in dataclasses.fields(CalibrationSettings)}
+    if key not in fields or not _:
+        raise argparse.ArgumentTypeError(f"use key=value with key one of {sorted(fields)}")
+    return key, (int(val) if fields[key] in (int, "int") else float(val))
+
+
 def _row(it: dict) -> dict:
     return {"id": it["id"], "kind": it["kind"], "status": it["status"],
-            "type": it["run_type"] or (it["suggested_type"] or "?") + ("?" if it["type_uncertain"] and not it["run_type"] else ""),
+            "type": _type_label(it),
             "rate": it["commanded_rate"], "flags": len(it["flags"]), "committed": "yes" if it["committed"] else ""}
 
 
@@ -55,6 +75,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--legacy-root", help="Folder with fe_data/ and results/ from the earlier analysis (legacy conversion).")
     s.add_argument("--legacy-cal-csv")
     s.add_argument("--legacy-session-value", help="Text in the old tables' session column (default: the session label).")
+    s.add_argument("--cal-setting", action="append", type=_cal_setting, default=[], metavar="KEY=VALUE",
+                   help="Override a calibration setting or flag threshold, for example max_rms_log10=0.3.")
 
     sub.add_parser("imports", help="List the staging imports in this database.")
     for name, helptext in (("list", "List the items of an import."), ("show", "Show one import's history.")):
@@ -66,6 +88,10 @@ def build_parser() -> argparse.ArgumentParser:
         s = sub.add_parser(name)
         s.add_argument("import_id")
         s.add_argument("items", nargs="+")
+        if name == "preview":
+            s.add_argument("--plot", action="store_true", help="Write the PSD-fit PNG for calibration items and print its path.")
+            s.add_argument("--plot-dir", help="Copy the PNG(s) into this folder.")
+            s.add_argument("--open", action="store_true", help="Open the PNG with the system viewer or browser.")
     for name in ("reject", "skip"):
         s = sub.add_parser(name)
         s.add_argument("import_id")
@@ -74,7 +100,9 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("label-type", help="Set the run type by hand.")
     s.add_argument("import_id")
     s.add_argument("item")
-    s.add_argument("run_type", choices=rf.RUN_TYPES)
+    s.add_argument("run_type", choices=rf.RUN_TYPES + tuple(rf.RUN_TYPE_ALIASES),
+                   help="Toolbox name; step_voltage, dynamic and constant are accepted as aliases.")
+    s.add_argument("--subtype", choices=rf.PUPPET_SUBTYPES, help="Puppet subtype.")
     s.add_argument("--commanded-rate", type=float)
     s = sub.add_parser("label-keys", help="Set the bead or tether by hand.")
     s.add_argument("import_id")
@@ -85,6 +113,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("import_id")
     s.add_argument("items", nargs="*", help="Only these approved items (default: all approved).")
     s.add_argument("--notes", default="")
+    s = sub.add_parser("calibration", help="Show a bead's active calibration (its own; there is no fallback).")
+    s.add_argument("--session", required=True)
+    s.add_argument("--bead", required=True)
+    s.add_argument("--plot-out", help="Copy the stored PSD-fit PNG to this path.")
     return p
 
 
@@ -96,7 +128,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             db = _db(args, create=args.create_db)
             imp = StagingImport.scan(db, args.raw_dir, args.session, import_id=args.import_id, notes=args.notes,
                                      legacy_root=args.legacy_root, legacy_cal_csv=args.legacy_cal_csv,
-                                     legacy_session_value=args.legacy_session_value)
+                                     legacy_session_value=args.legacy_session_value,
+                                     cal_settings=dict(args.cal_setting) or None)
             if out:
                 out({"import_id": imp.import_id, "counts": imp.counts(), "items": imp.items()})
             else:
@@ -105,6 +138,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(_table([_row(i) for i in imp.items()], ["id", "kind", "status", "type", "rate", "flags"]))
             return 0
         db = _db(args)
+        if args.cmd == "calibration":
+            sess = db.session(args.session)
+            rec = sess.active_calibration(args.bead)
+            fig = sess.calibration_figure(args.bead)
+            if args.plot_out and fig is not None:
+                import shutil
+                shutil.copyfile(fig, args.plot_out)
+                fig = args.plot_out
+            if out:
+                out({**rec, "figure_path": str(fig) if fig else None})
+            else:
+                print(f"{args.session} {args.bead} {rec['cal_version']}: fc = {rec.get('fc_clean_hz')} Hz, "
+                      f"k = {rec.get('k_pn_nm_clean')} pN/nm, k/mW = {rec.get('k_per_mw_clean')}, "
+                      f"flag = {rec.get('cal_flag') or 'none'}")
+                print(f"figure: {fig or '(none)'}")
+            return 0
         if args.cmd == "imports":
             ids = list_imports(db)
             print(json.dumps(ids) if out else ("\n".join(ids) or "(none)"))
@@ -133,11 +182,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                         print(f"  flag: {f}")
                     for k, v in (res["summary"] or {}).items():
                         print(f"  {k}: {v}")
+                    if res.get("payload") and res["payload"].get("caption"):
+                        print(f"  fit: {res['payload']['caption']}")
+                    fig = None
+                    if args.plot:
+                        try:
+                            dest = (Path(args.plot_dir) / f"{item_id.replace('/', '__')}_psd_fit.png") if args.plot_dir else None
+                            fig = imp.plot(item_id, dest)
+                        except StagingError as exc:
+                            print(f"  plot: {exc}")
+                    elif res.get("figure_path"):
+                        fig = res["figure_path"]
+                    if fig:
+                        print(f"  figure: {fig}")
+                        if args.open:
+                            webbrowser.open(Path(fig).resolve().as_uri())
+                elif args.cmd == "process" and res.get("payload", {}).get("figure"):
+                    print(f"{res['id']}: {res['status']}  {res['payload'].get('detail', '')}")
+                    print(f"  figure: {imp.figure_path(item_id)}")
                 else:
                     print(f"{res['id']}: {res['status']}")
         elif args.cmd == "label-type":
-            res = imp.label_run_type(args.item, args.run_type, commanded_rate=args.commanded_rate)
-            print(json.dumps(res, default=str) if out else f"{res['id']}: run_type={res['run_type']}")
+            res = imp.label_run_type(args.item, args.run_type, subtype=args.subtype, commanded_rate=args.commanded_rate)
+            print(json.dumps(res, default=str) if out else f"{res['id']}: run_type={_type_label(res)}")
         elif args.cmd == "label-keys":
             res = imp.label_keys(args.item, bead=args.bead, tether=args.tether)
             print(json.dumps(res, default=str) if out else f"{res['id']}: bead={res['bead']} tether={res['tether']}")
@@ -147,7 +214,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                   f"Committed {len(res['committed'])} item(s) to session {res['session']}"
                   f"{', processing version ' + res['version'] if res['version'] else ''}.")
         return 0
-    except (ValueError, KeyError, FileNotFoundError, FileExistsError) as exc:
+    except (ValueError, LookupError, FileNotFoundError, FileExistsError) as exc:
         print(f"error: {exc.args[0] if isinstance(exc, KeyError) else exc}", file=sys.stderr)
         return 2
 
