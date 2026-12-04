@@ -478,3 +478,76 @@ def test_real_analysis_result_can_be_saved_and_rerun(dfs_results):
     again = ana.rerun(r["db"], p)
     for name, df in again.tables().items():
         pd.testing.assert_frame_equal(df.reset_index(drop=True), tabs[name].reset_index(drop=True), check_dtype=False)
+
+
+# ---------------------------------------------------------------- local app routes on the real folders (PR 7)
+def _app_client(tmp_path):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+
+    from optical_trap_gui.server import create_app
+
+    c = TestClient(create_app(db_root=tmp_path / "otc_db", local_overrides_path=tmp_path / "local_overrides.json"))
+    assert c.post("/api/database/create").status_code == 200
+    return c
+
+
+def _app_scan(c, raw, session):
+    r = c.post("/api/imports", json={"raw_dir": str(raw), "session": session, "import_id": f"w-{session}"})
+    assert r.status_code == 200, r.text
+    iid = f"w-{session}"
+    return iid, {i["id"]: i for i in c.get(f"/api/imports/{iid}").json()["items"]}
+
+
+def _app(c, iid, action, item, **kw):
+    return c.post(f"/api/imports/{iid}/items/{action}", json={"item": item, **kw})
+
+
+@pytest.mark.parametrize("session,folder,flagged", [("2026-11-19", "2026_11_19_9Zipper_unzipping", {"Bead_2"}),
+                                                    ("2026-12-02", "2026_12_02_9Zipper_unzipping", set())])
+def test_real_pr7_app_import_flags_and_view_before_approve(tmp_path, session, folder, flagged):
+    c = _app_client(tmp_path)
+    iid, items = _app_scan(c, Path(ROOT) / folder / "raw", session)
+    assert list((tmp_path / "otc_db" / "sessions").iterdir()) == []  # scanning writes only staging
+    cals = sorted(i for i, it in items.items() if it["kind"] == "calibration")
+    assert cals
+    first = cals[0]
+    r = _app(c, iid, "approve", first)
+    assert r.status_code == 409 and "has not been viewed" in r.json()["error"]
+    got = set()
+    for item in cals:
+        assert _app(c, iid, "preview", item).json()["status"] == "viewed"
+        tr = c.get(f"/api/imports/{iid}/trace", params={"item": item}).json()
+        assert tr["n_samples"] > 0 and tr["n_points"] <= 4000 and tr["power_mw"]
+        p = _app(c, iid, "process", item)
+        assert p.status_code == 200, p.text
+        assert c.get(f"/api/imports/{iid}/figure", params={"item": item}).status_code == 200
+        assert len(c.get(f"/api/imports/{iid}/psd", params={"item": item}).json()["freq_hz"]) > 10
+        assert p.json()["payload"]["kind"] == "raw_calibration"
+        if p.json()["payload"]["cal_flag"]:
+            got.add(item.split("/")[0])
+    assert got == flagged
+
+
+def test_real_pr7_app_commit_1202_bead_2_calibration_and_read_it_back(tmp_path):
+    c = _app_client(tmp_path)
+    iid, items = _app_scan(c, Path(ROOT) / "2026_12_02_9Zipper_unzipping" / "raw", "2026-12-02")
+    item = "Bead_2/cal100mw"
+    assert item in items
+    _app(c, iid, "preview", item)
+    rec = _app(c, iid, "process", item).json()["payload"]["fit"]
+    _app(c, iid, "approve", item)
+    assert c.post(f"/api/imports/{iid}/commit", json={"items": [item]}).json()["committed"] == [item]
+    expected = pd.read_csv(Path(ROOT) / "2026_12_02_9Zipper_unzipping" / "calibration"
+                           / "calibration_track1_per_bead_2026_12_02.csv").set_index("bead").loc["Bead_2"]
+    d = c.get("/api/sessions/2026-12-02/calibration/Bead_2").json()
+    assert d["active"]["cal_version"] == "v001" and d["has_figure"] and d["has_psd"]
+    assert abs(d["active"]["k_per_mw_clean"] - rec["k_per_mw_clean"]) < 1e-15
+    assert abs(d["active"]["k_per_mw_clean"] - expected["k_per_mw_clean"]) < CAL_TOL["k_per_mw_clean"]
+    assert c.get("/api/sessions/2026-12-02/calibration/Bead_3").status_code == 409  # not committed: never borrowed
+    # a tether run of Bead_2 now processes with Bead_2's own calibration
+    run = "Bead_2/tether1_ppt_1000"
+    _app(c, iid, "preview", run)
+    p = _app(c, iid, "process", run)
+    assert p.status_code == 200 and p.json()["payload"]["calibration"]["bead"] == "Bead_2", p.text

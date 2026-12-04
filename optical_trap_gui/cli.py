@@ -160,6 +160,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--cycle", type=int, action="append", help="Cycle number (repeatable; default: every cycle of the run).")
     s.add_argument("--version", help="Processing version (default: the active one).")
     s.add_argument("--out-dir", required=True, help="Figures are written to <out-dir>/<qc_plot path of each cycle>.")
+    s = sub.add_parser("serve", help="Start the local app on 127.0.0.1 (same as the otc-gui command) and open Chrome.")
+    s.add_argument("--port", type=int, default=8000)
+    s.add_argument("--no-browser", action="store_true")
     s = sub.add_parser("analysis-selection", help="Write the offered default selection for these sessions to a JSON file, to edit before analyze.")
     s.add_argument("--session", required=True, action="append", help="Session label (repeatable).")
     s.add_argument("--version", action="append", default=[], metavar="SESSION=VERSION",
@@ -217,6 +220,10 @@ def _analyze(db: Database, args: argparse.Namespace, out) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     out = (lambda obj: print(json.dumps(obj, indent=2, default=str))) if args.json else None
+    if args.cmd == "serve":
+        from .server import main as serve_main
+        return serve_main([*(["--db", args.db] if args.db else []), *(["--config", args.config] if args.config else []),
+                           "--port", str(args.port), *(["--no-browser"] if args.no_browser else [])])
     try:
         if args.cmd == "scan":
             db = _db(args, create=args.create_db)

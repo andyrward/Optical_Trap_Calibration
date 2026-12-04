@@ -26,7 +26,11 @@ web = [
 ]
 test = [
     "pytest>=8.0,<9.0",
+    "httpx",  # FastAPI TestClient
 ]
+
+[project.scripts]
+otc-gui = "optical_trap_gui.server:main"
 
 [tool.setuptools]
 # The existing flat modules stay at the top level with their current import names.
@@ -47,6 +51,9 @@ py-modules = [
 
 [tool.setuptools.packages.find]
 include = ["optical_trap_gui*"]
+
+[tool.setuptools.package-data]
+"optical_trap_gui.server" = ["static/*", "templates/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

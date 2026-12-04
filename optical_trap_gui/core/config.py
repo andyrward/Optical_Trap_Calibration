@@ -31,6 +31,35 @@ DB_ROOT_ENV_VAR = "OTC_DB_ROOT"
 CONFIG_ENV_VAR = "OTC_GUI_CONFIG"
 CONFIG_DB_ROOT_KEY = "db_root"
 INTENDED_DROPBOX_PATH = "/Andrew Ward/Wyss_Lab_Notebook_Andy/Project_Datasets/DNA_Calipers/Reports"
+# Confirmed by Andrew on 2026-12-04: the database is the OTC_Database subfolder of that Reports folder. This is only a
+# suggestion shown to the user; the local path still has to be set per machine, and nothing here creates it.
+INTENDED_DB_SUBFOLDER = "OTC_Database"
+INTENDED_DB_PATH = f"{INTENDED_DROPBOX_PATH}/{INTENDED_DB_SUBFOLDER}"
+
+
+def _toml_value(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, str):
+        return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    raise ValueError(f"Only plain strings, numbers and booleans can be written to the config file, not {type(v).__name__}.")
+
+
+def write_db_root(db_root: str | Path, config_path: str | Path | None = None) -> Path:
+    """Set ``db_root`` in the config file that :func:`resolve_db_root` reads, keeping any other plain keys.
+
+    Only the config file is written. The database folder itself is not created or touched.
+    """
+    p = Path(config_path).expanduser() if config_path else default_config_path()
+    cfg = read_config(p)
+    cfg[CONFIG_DB_ROOT_KEY] = str(Path(db_root).expanduser())
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text("".join(f"{k} = {_toml_value(v)}\n" for k, v in cfg.items()), encoding="utf-8")
+    tmp.replace(p)
+    return p
 
 
 class DatabaseRootNotConfigured(RuntimeError):
@@ -71,5 +100,6 @@ def resolve_db_root(explicit: str | Path | None = None, *, config_path: str | Pa
         "No database root is configured. Pass a path explicitly, set the "
         f"{DB_ROOT_ENV_VAR} environment variable, or set {CONFIG_DB_ROOT_KEY!r} in the config file "
         f"({Path(config_path).expanduser() if config_path else default_config_path()}). "
-        f"The intended location is the Dropbox folder {INTENDED_DROPBOX_PATH!r}; use its local path on this machine."
+        f"The intended location is the {INTENDED_DB_SUBFOLDER!r} subfolder of the Dropbox folder {INTENDED_DROPBOX_PATH!r}; "
+        "use its local path on this machine."
     )

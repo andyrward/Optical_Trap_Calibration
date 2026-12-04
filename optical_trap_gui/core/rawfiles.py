@@ -11,6 +11,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import pandas as pd
+
+
 RUN_TYPES = ("calibration", "tether_formation", "oscillator", "puppet")  # the optical_trap_toolbox names, modes 0-3
 PUPPET_SUBTYPES = ("dynamic", "constant")
 RUN_TYPE_HELP = {
@@ -151,6 +155,50 @@ def voltage_summary(path: str | Path) -> dict[str, Any]:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             n += chunk.count(b",") + chunk.count(b"\n")
     return {"size_bytes": path.stat().st_size, "n_fields": n + 1 if n else 0}
+
+
+def _envelope_index(y: np.ndarray, max_points: int) -> np.ndarray:
+    """Indices that keep the minimum and maximum of each bucket, so a decimated trace keeps its spikes and drops."""
+    n = len(y)
+    if n <= max_points:
+        return np.arange(n)
+    b = int(np.ceil(n / max(1, max_points // 2)))
+    idx = []
+    for start in range(0, n, b):
+        seg = y[start:start + b]
+        if np.all(np.isnan(seg)):
+            idx.append(start)
+            continue
+        i0, i1 = int(np.nanargmin(seg)), int(np.nanargmax(seg))
+        idx.extend(sorted({start + i0, start + i1}))
+    return np.asarray(idx, dtype=int)
+
+
+def raw_trace(dat_path: str | Path, voltage_path: str | Path | None = None, *, max_points: int = 4000) -> dict[str, Any]:
+    """A raw ``.dat`` file as plottable series: time, track-1 position (mean of columns 1 and 3, nm), and, when the
+    run's ``_Voltage.dat`` is given, its per-sample trap power (mW). Long traces are decimated to about ``max_points``
+    points by keeping each bucket's minimum and maximum track-1 position. Nothing is written."""
+    dat_path = Path(dat_path)
+    d = pd.read_csv(dat_path, sep=r"[\t ,]+", header=None, engine="python", dtype=float).to_numpy(float)
+    if d.ndim != 2 or d.shape[1] < 4 or len(d) == 0:
+        raise ValueError(f"{dat_path.name}: expected a time column and edge-tracker columns.")
+    t = d[:, 0]
+    x = (d[:, 1] + d[:, 3]) / 2
+    idx = _envelope_index(x, max_points)
+    out: dict[str, Any] = {"file": dat_path.name, "n_samples": int(len(t)), "n_points": int(len(idx)),
+                           "decimated": bool(len(idx) < len(t)), "time_s": t[idx].tolist(), "track1_nm": x[idx].tolist(),
+                           "power_mw": None, "power_note": None}
+    if voltage_path is not None and Path(voltage_path).is_file():
+        from .calibration import per_sample_power
+        pw = per_sample_power(voltage_path)["power_mw"].to_numpy(float)
+        if len(pw) == len(t):
+            out["power_mw"] = pw[idx].tolist()
+        elif len(pw) == 1:
+            out["power_mw"] = [float(pw[0])] * len(idx)
+            out["power_note"] = "constant power (one value in the voltage file)"
+        else:
+            out["power_note"] = f"voltage file has {len(pw)} samples for {len(t)} frames; power not shown"
+    return out
 
 
 @dataclass

@@ -6,8 +6,8 @@ This folder documents the experiment GUI work. The GUI itself (import, calibrati
 
 ```
 pip install -e .            # the package and the existing flat modules
-pip install -e ".[web]"     # also FastAPI, uvicorn and Jinja2 (needed by web_app.py)
-pip install -e ".[test]"    # also pytest
+pip install -e ".[web]"     # also FastAPI, uvicorn and Jinja2 (needed by web_app.py and by the local app, otc-gui)
+pip install -e ".[test]"    # also pytest and httpx
 python -m pytest
 ```
 
@@ -23,7 +23,7 @@ The database location is a setting. It is never hard-coded, because the Dropbox 
 
 If none of these is set, opening a database raises an error that names all three.
 
-**Intended location.** Andrew intends to keep the master database in the Dropbox shared folder "Reports", whose Dropbox path is `/Andrew Ward/Wyss_Lab_Notebook_Andy/Project_Datasets/DNA_Calipers/Reports`. On each machine, set `OTC_DB_ROOT` to the local path of that folder (or of a subfolder of it, such as `OTC_Database`). For example, in a shell profile:
+**Intended location.** The master database goes in the `OTC_Database` subfolder of the Dropbox shared folder "Reports", whose Dropbox path is `/Andrew Ward/Wyss_Lab_Notebook_Andy/Project_Datasets/DNA_Calipers/Reports` (decided by Andrew on 2026-12-04). On each machine, set the database root to the local path of that subfolder, either in the local app's Settings screen (see "Local app (PR 7)" below) or by hand. For example, in a shell profile:
 
 ```
 export OTC_DB_ROOT="<local path to the Dropbox Reports folder>/OTC_Database"
@@ -416,3 +416,50 @@ Python 3.10 the original script gives fit values that differ from the stored one
 comparison of the fits with the stored files runs on Python 3.11 and later and is skipped on 3.10 with that reason; the
 summary, transform, groups and replicates are compared exactly on every Python, and the script comparison covers the
 fits on 3.10. No tolerance is used.
+
+
+## Local app (PR 7)
+
+PR 7 adds a local web app on top of the library: a Settings screen, the import staging screen and the calibration screen. The app only calls the library, so every rule above (view before approve, required reasons, refused changed files, each bead's own calibration, nothing in the master store before commit) applies in the app as well. Processing and analysis screens come in later pull requests.
+
+### Launch on a Mac
+
+From the repository folder, once:
+
+```
+pip install -e '.[web]'
+```
+
+Then, each time:
+
+```
+otc-gui
+```
+
+This starts the app on `http://127.0.0.1:8000` and opens that address in Google Chrome (or the default browser when Chrome is not installed). Stop it with Ctrl+C in the terminal. Options: `--port 8123` to use another port, `--db <folder>` to use a database folder for this run only, `--config <file>` for another config file, and `--no-browser` to start without opening a browser. `python -m optical_trap_gui.server` and `python -m optical_trap_gui.cli serve` do the same.
+
+The app listens on 127.0.0.1 only, so other machines on the network cannot reach it. One user is assumed.
+
+### Settings and the database folder
+
+The Settings screen shows the configured database root and suggests the `OTC_Database` subfolder of the Dropbox "Reports" folder. Enter that folder's local path on this machine (on a Mac it is usually under `~/Library/CloudStorage/Dropbox…/` or `~/Dropbox/`; the app does not guess it). **Use and save to config** writes `db_root` to the config file named above and creates nothing. **Create database here** creates an empty database in that folder only when you press it, and it refuses a folder that already holds a database. The app never creates the folder on Dropbox by itself.
+
+The same screen lists committed sessions and lets you remap a session's raw folder on this machine. A remap is refused when the files in the new folder do not match the session's manifest.
+
+### Import screen
+
+Enter a raw session folder (for example the local copy of `2026_12_02_9Zipper_unzipping/raw`) and the session date, then **Scan folder**. A scan writes only to `staging/`. Opening an item shows its summary, the raw trace (track-1 position, with trap power from the `_Voltage.dat` file on a second axis; long traces are drawn as the minimum and maximum of each bucket), and, after **Process**, the proposal. For a calibration item the proposal shows the fit values, an interactive log-log PSD with the fit, and the stored PSD-fit figure. Opening an item counts as viewing it. **Approve**, **Reject** and **Skip** (the last two need a reason) and the run-type and key labels call the library directly. **Commit approved items** writes only approved items to the master store.
+
+A run is processed only after its own bead's calibration has been committed in the same session. The order for a new session is therefore: process and approve each bead's calibration, commit, then process and approve the runs, and commit again.
+
+### Calibration screen
+
+The calibration screen lists each bead of a session with its active calibration version, fc, k, k per mW and flags. Selecting a bead shows its record, the interactive PSD with the fit, the stored figure and the version history. A bead without its own calibration shows that it is missing; it is never given another bead's or another session's calibration. Flags (for example 11/19 Bead_2) are shown and never hidden.
+
+### Trying it on 11/19 and 12/02
+
+Use a scratch database folder (not the Dropbox one) for a first try: `otc-gui --db /tmp/otc_try`, then **Create database here** in Settings. Scan the 12/02 raw folder as session `2026-12-02`, open `Bead_2/cal100mw`, process, approve and commit it, then open `Bead_2/tether1_ppt_1000` and process it. Scanning the 11/19 raw folder as `2026-11-19` and processing the calibration items shows the calibration flag on Bead_2 only.
+
+### Tests
+
+`tests/gui/test_server.py` and `tests/gui/test_server_helpers.py` drive the routes with FastAPI's TestClient on synthetic folders and run in CI. `tests/gui/test_real_folder.py -k pr7` runs the same routes on the 11/19 and 12/02 folders when `OTC_LEGACY_9NT_ROOT` is set; it uses a temporary database and does not touch Dropbox.
