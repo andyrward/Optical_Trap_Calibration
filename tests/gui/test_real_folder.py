@@ -77,6 +77,7 @@ def test_real_calibration_reproduces_the_csv(session, raw, expected):
 # calibration record (the stored per-bead CSV; 11/19 Bead_2's flag text from the combined per-session CSV), and every
 # output is compared byte for byte with the stored 9NT outputs, written with the scripts' own CSV writers.
 import gzip  # noqa: E402
+import json  # noqa: E402
 import io  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
@@ -326,3 +327,154 @@ def test_real_constant_lifetime_table(processed, session):
     cyc = sess.read_table("cycles")
     sv = cyc[(cyc.run == SURVIVED[1]) & (cyc.cycle == 0)].iloc[0]
     assert pd.isna(sv.lifetime_s) and sv.censored == True and not sv.event  # noqa: E712
+
+
+# ---------------------------------------------------------------- analysis library (PR 6)
+# The stored DFS files were written by make_rupture_viewer.py (dfs_analysis.run_all three times: default filters,
+# excluding calibration-flagged rows, unweighted) from the 9NT viewer's rows, whose floats its clean() rounds to six
+# significant digits. The selections below are the library's offered defaults (input_sig_digits=6 is part of them);
+# the 11/19-only files name replicates "<bead> <tether>" because that table had no session column.
+from optical_trap_gui.core import analysis as ana  # noqa: E402
+
+DFS_STORED = {
+    "9NT": ("2026_11_19_9Zipper_unzipping", ("2026-11-19",), "bead_tether"),
+    "9NT_combined": ("9Zipper_9NT_combined", ("2026-11-19", "2026-12-02"), "session_bead_tether"),
+}
+DFS_GROUPS = {"9NT": ([20, 31, 21, 17], [19, 18, 21, 8]), "9NT_combined": ([28, 47, 21, 17], None)}
+FIT_KEYS = ("fit_default", "sensitivity_excluding_calibration_flagged", "sensitivity_unweighted")
+
+
+@pytest.fixture(scope="module")
+def dfs_results(processed):
+    db, out = processed
+    res = {}
+    for tag, (folder, sessions, label) in DFS_STORED.items():
+        if not all(s in out for s in sessions):
+            continue
+        base = ana.default_selection(db, sessions).replace(replicate_label=label)
+        d, e, u = (ana.analyse(db, s) for s in ana.nine_nt_selections(base))
+        stored = Path(ROOT) / folder / "results"
+        res[tag] = dict(db=db, base=base, results=(d, e, u), files=ana.nine_nt_dfs_files(d, e, u), stored=stored,
+                        fit=json.loads((stored / f"dfs_fit_{tag}.json").read_text()))
+    return res
+
+
+def _tag(dfs_results, tag):
+    if tag not in dfs_results:
+        pytest.skip("needs both sessions")
+    return dfs_results[tag]
+
+
+@pytest.mark.parametrize("tag", list(DFS_STORED))
+def test_real_dfs_summary_and_transform_reproduce_the_stored_files_exactly(dfs_results, tag):
+    """Runs on every Python: the summary and lifetime-transform files, both scenarios, byte for byte."""
+    r = _tag(dfs_results, tag)
+    d, e, _ = r["results"]
+    assert [g["rate"] for g in d.dfs["groups"]] == [100, 1000, 4000, 10000]
+    assert [g["n"] for g in d.dfs["groups"]] == DFS_GROUPS[tag][0]
+    if DFS_GROUPS[tag][1]:
+        assert [g["n"] for g in e.dfs["groups"]] == DFS_GROUPS[tag][1]
+    assert r["files"]["summary"] == (r["stored"] / f"dfs_summary_{tag}.csv").read_bytes()
+    assert r["files"]["transform"] == (r["stored"] / f"dfs_lifetime_transform_{tag}.csv").read_bytes()
+    assert len(r["files"]["summary"].decode().splitlines()) - 1 == (23 if tag == "9NT" else 27)
+    assert len(r["files"]["transform"].decode().splitlines()) - 1 == (58 if tag == "9NT" else 62)
+
+
+@pytest.mark.parametrize("tag", list(DFS_STORED))
+def test_real_dfs_groups_and_replicates_in_the_fit_file_are_exact(dfs_results, tag):
+    """Runs on every Python: every part of dfs_fit_*.json except the fits and the old constant_force_runs block."""
+    r = _tag(dfs_results, tag)
+    doc, stored = r["files"]["fit"], dict(r["fit"])
+    assert "constant_force_runs" in stored and "constant_force_runs" not in doc  # the old censored MLE is not reproduced
+    stored.pop("constant_force_runs")
+    assert list(doc) == list(stored)
+    for k in stored:
+        if k == "fit_default":
+            assert list(doc[k]) == list(stored[k])  # same fields; the values are checked below and against the script
+        elif k in FIT_KEYS:  # the sensitivity blocks: params (and groups) exact here, the fit below
+            assert {kk: v for kk, v in doc[k].items() if kk != "fit"} == {kk: v for kk, v in stored[k].items() if kk != "fit"}, k
+        else:
+            assert doc[k] == stored[k], k
+
+
+@pytest.mark.skipif(PY310, reason="the Bell-Evans fit (numpy.polyfit start, scipy curve_fit) differs in the last bits under the "
+                                  "numpy/scipy builds for Python 3.10, as the original dfs_analysis.py does there; on 3.10 the "
+                                  "port is compared with the original script run on the same machine instead")
+@pytest.mark.parametrize("tag", list(DFS_STORED))
+def test_real_dfs_fit_file_reproduces_the_stored_file_exactly(dfs_results, tag):
+    r = _tag(dfs_results, tag)
+    stored = dict(r["fit"])
+    stored.pop("constant_force_runs")
+    assert r["files"]["fit"]["fit_default"] == stored["fit_default"]
+    assert r["files"]["fit"] == stored
+    assert json.dumps(r["files"]["fit"], indent=1, allow_nan=False) == json.dumps(stored, indent=1)
+
+
+def test_real_exclude_cal_flagged_scenario_is_a_selection(dfs_results):
+    """The stored second scenario is the default selection with include_cal_flagged=False, nothing else."""
+    r = _tag(dfs_results, "9NT")
+    _, e, _ = r["results"]
+    assert e.selection == r["base"].replace(include_cal_flagged=False)
+    assert sum(g["n"] for g in e.dfs["groups"]) == 66
+    rows = ana.load_rows(r["db"], r["base"])[0]
+    assert {x["bead"] for x in rows if x["calflag"]} == {"Bead_2"}
+    assert not any(x["calflag"] for x in ana.load_rows(r["db"], e.selection)[0])
+    scen = "excluding rows with a calibration flag"
+    ours = [ln for ln in r["files"]["summary"].decode().splitlines() if ln.startswith(scen)]
+    stored = [ln for ln in (r["stored"] / "dfs_summary_9NT.csv").read_text().splitlines() if ln.startswith(scen)]
+    assert ours == stored and len(stored) == 10
+    ours = [ln for ln in r["files"]["transform"].decode().splitlines() if ln.startswith(scen)]
+    stored = [ln for ln in (r["stored"] / "dfs_lifetime_transform_9NT.csv").read_text().splitlines() if ln.startswith(scen)]
+    assert ours == stored and stored
+    st = r["fit"]["sensitivity_excluding_calibration_flagged"]
+    assert st["params"] == {"dF": 1.0, "min_dz": 20.0, "min_n": 3, "weighted": True, "exclude_cal_flagged": True}
+    if not PY310:
+        assert r["files"]["fit"]["sensitivity_excluding_calibration_flagged"]["fit"] == st["fit"]
+
+
+@pytest.mark.parametrize("tag", list(DFS_STORED))
+def test_real_dfs_matches_original_script_run_on_this_machine(dfs_results, tag, tmp_path):
+    """Same Python, same numpy/scipy: make_rupture_viewer.run_dfs (dfs_analysis.py, unchanged) on the same rows writes
+    the same three files, fits included, byte for byte."""
+    import argparse
+    import importlib
+
+    r = _tag(dfs_results, tag)
+    scripts = Path(ROOT) / "2026_11_19_9Zipper_unzipping" / "scripts"
+    sys.path.insert(0, str(scripts))
+    try:
+        mrv = importlib.import_module("make_rupture_viewer")
+        rows = ana.load_rows(r["db"], r["base"])[0]
+        if r["base"].replicate_label == "bead_tether":
+            rows = [{**x, "session": None} for x in rows]  # the original 11/19 table had no session column
+        mrv.run_dfs(rows, argparse.Namespace(dfs_bin=1.0, dfs_min_n=3, no_dfs_files=False, dfs_out_dir=str(tmp_path),
+                                             out=str(tmp_path / "x.html"), dfs_tag=tag))
+    finally:
+        sys.path.remove(str(scripts))
+    assert r["files"]["summary"] == (tmp_path / f"dfs_summary_{tag}.csv").read_bytes()
+    assert r["files"]["transform"] == (tmp_path / f"dfs_lifetime_transform_{tag}.csv").read_bytes()
+    orig = json.loads((tmp_path / f"dfs_fit_{tag}.json").read_text())
+    orig.pop("constant_force_runs")
+    assert json.dumps(r["files"]["fit"], indent=1, allow_nan=False) == json.dumps(orig, indent=1)
+
+
+def test_real_constant_force_output_is_the_pr5_lifetime_table(dfs_results):
+    r = _tag(dfs_results, "9NT")
+    d, _, _ = r["results"]
+    lt = r["db"].session("2026-11-19").read_table("constant_lifetimes")
+    c = d.constant
+    assert len(c) == len(lt) == 19
+    assert list(zip(c.bead, c.run, c.cycle)) == list(zip(lt.bead, lt.run, lt.cycle))
+    assert c.lifetime_s.equals(lt.lifetime_s.astype(float)) and c.hold_mean_force_pn.equals(lt.hold_mean_force_pn.astype(float))
+    assert (SURVIVED[1], 0) not in set(zip(c.run, c.cycle))
+
+
+def test_real_analysis_result_can_be_saved_and_rerun(dfs_results):
+    r = _tag(dfs_results, "9NT_combined")
+    d, _, _ = r["results"]
+    p = ana.save_result(r["db"], d, "combined default")
+    rec, tabs = ana.load_result(p)
+    assert {k: v["processing_version"] for k, v in rec["sources"].items()} == {"2026-11-19": "v001", "2026-12-02": "v001"}
+    again = ana.rerun(r["db"], p)
+    for name, df in again.tables().items():
+        pd.testing.assert_frame_equal(df.reset_index(drop=True), tabs[name].reset_index(drop=True), check_dtype=False)

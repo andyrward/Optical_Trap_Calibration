@@ -296,8 +296,8 @@ them at each cycle's `qc_plot` path, the same relative path the scripts used.
   post-event force, `cal_flag`, `k_per_mw`, QC flags, QC plot path). Survived, already-open and before-hold-start rows
   stay in `cycles` and `rupture_table` for inspection.
 
-Censored-lifetime statistics (Kaplan–Meier, an MLE using survived holds), grouping of lifetimes by hold force and
-Figure 10 are PR 6 and PR 9. The trace-inspection and processing screens are PR 8 and call this API.
+Grouping of lifetimes by hold force is in the analysis library (PR 6, below). Censored-lifetime statistics
+(Kaplan–Meier, an MLE using survived holds) are out of scope for the first release. Figure 10 is PR 9. The trace-inspection and processing screens are PR 8 and call this API.
 
 ### Regression
 
@@ -319,3 +319,100 @@ runs on Python 3.11 and later and is skipped on 3.10 with that reason stated; no
 Python, a separate test runs the original `rupture_pipeline.py` from the session's `scripts/` folder on the same machine and
 requires the port's cycle table, FE traces and run meta to be byte-identical to its output. Every other exact check
 (rounded tables, FE traces, meta files) also runs on 3.10.
+
+## Analysis library (PR 6)
+
+`optical_trap_gui.core.analysis` runs dynamic force spectroscopy (DFS), the lifetime transform and constant-force
+lifetimes on a selection that the user has made. It is the port, once, of the 9NT `dfs_analysis.py` (the Python reference
+that `make_rupture_viewer.py` calls). The analysis workspace, Figures 8–10 and the axis controls are PR 9 and call this
+API; file exports and the HTML viewer are PR 10.
+
+### The selection rule
+
+Every analysis takes a `Selection`. `analyse(db, selection)` refuses anything else. A selection states:
+
+- `sessions`: each session label with the processing version to read (for example `{"2026-11-19": "v001"}`);
+- `experiment_types`: `dynamic`, `constant`, or both;
+- `rate_groups`: the commanded rates and how they are grouped (`RateGroup(label, rates, sessions=, beads=, tethers=)`).
+  One group per rate is the usual choice; a group can pool rates, and `split_rate_group` splits one rate by session,
+  bead or tether (for example rate 10000 by bead). A row in no group is left out, and a row that matches two groups is
+  refused;
+- `include_cal_flagged` and `include_qc_flagged`;
+- optional `replicates` (session, bead, tether) and `runs` (session, bead, tether, run) to restrict the rows;
+- `min_dz_nm` (minimum extension jump), `min_pre_event_extension_nm` (off by default), `bin_width_pn`, `min_n_fit`,
+  `weighted_fit`, `kbt_pn_nm`, `replicate_min_n_kde`, and `hold_force_bin_pn` (group constant-force lifetimes by hold
+  mean force; off by default);
+- `replicate_label`: `session_bead_tether` (the default; the same bead name on two days is two replicates) or
+  `bead_tether` (only to reproduce files written from a table without a session column). `replicate_pools` pools named
+  replicates deliberately;
+- `input_sig_digits`: the 9NT viewer rounded every row value to 6 significant digits (`clean()`) before `run_dfs`, and the
+  stored DFS files depend on that rounding. The default is therefore 6; `None` uses full precision;
+- `apply_edits`: the session's effective edits are applied as a view (see below).
+
+`default_selection(db, sessions)` only *offers* the defaults that reproduce the stored 9NT "default filters" files:
+every dynamic and constant row of those sessions at their active processing versions, calibration-flagged and other
+QC-flagged rows included, one group per commanded rate (rate 10000 not split), `min_dz_nm = 20`, no minimum pre-event
+extension, ΔF = 1 pN, at least 3 events per group in the fit, weighted fit, kBT = 4.11 pN·nm. These defaults were
+confirmed by Andrew on 2026-12-04. `nine_nt_selections(base)` gives the two other cuts the script ran: the same without
+calibration-flagged rows (the stored "excluding rows with a calibration flag" scenario) and the same unweighted.
+
+### What is computed
+
+- **DFS**: events are dynamic rows with a detected event, extension jump ≥ `min_dz_nm` (when known), a positive measured
+  loading rate and a rupture force. Per group: n, replicates, median, Q1 and Q3 of the measured loading rate (the
+  nominal rate is the median), median force, F* (peak of the MATLAB-`ksdensity`-style KDE, refined on 4001 points), the
+  100-point peak, the bandwidth (the error on F*), whether the group enters the fit, the spread of replicate medians and
+  the script's notes. Per replicate: n, medians, and F* when it has at least `replicate_min_n_kde` events.
+- **Bell–Evans fit** as `bell_fit` (f_β, ln k_off, their SEs and covariance, k_off, x_β, χ²).
+- **Lifetime transform** on the groups in the fit; every nonempty bin, including `n_i = 1`.
+- **Histograms** (bin centre, `n_i`, `n_tail`, density) and the **100-point KDE curves** of every group, for Figure 8.
+- **Constant-force lifetimes**: the ruptured in-hold lifetimes (the rows of the PR 5 `constant_lifetimes` table) after
+  the selection and edits, at full precision; with `hold_force_bin_pn`, also bins by hold mean force. Survived holds,
+  already-open holds and events before hold start have no lifetime and are not used. The old script's
+  `constant_force_runs` (an exponential MLE that counted survived holds as censored lifetimes) is not computed.
+
+### Edits
+
+Each selected session's effective edits are applied to the rows read, without touching the processing version:
+`exclude_run`, `exclude_cycle` and `exclude_event` drop the rows; `mark_no_event` and `mark_already_open` clear the event;
+`flag_calibration` marks the bead's rows as calibration-flagged; `override_event_time` drops the cycle (it needs
+reprocessing). An edit made on a different processing version than the one selected is not applied and is listed as
+needing review. Every edit and its effect is stored with the result.
+
+### Results and presets
+
+`save_result(db, result)` writes `<db>/analysis/results/<UTC time>_<name>/` with `analysis.json` (the full selection, the
+processing version and table SHA-256 of each session, the edits and their effect, the fit, the package version and git
+hash) and one Parquet file per table (`dfs_groups`, `dfs_replicates`, `lifetime_transform`, `histograms`, `kde_curves`,
+`constant_lifetimes`, and `constant_lifetime_bins` when asked for). A result folder is never overwritten.
+`rerun(db, path)` runs the stored selection again and refuses if a source table changed. `save_preset` /
+`load_preset` keep a selection in `analysis/presets/`.
+
+`nine_nt_dfs_files(default, excluding_cal, unweighted)` writes the three 9NT files (`dfs_summary`, `dfs_lifetime_transform`,
+`dfs_fit`) in the script's format, without the `constant_force_runs` block.
+
+### Command line
+
+```
+python -m optical_trap_gui.cli analysis-selection --session 2026-11-19 --session 2026-12-02 --out sel.json   # offered defaults
+python -m optical_trap_gui.cli analyze --selection sel.json [--save --name NAME] [--out-dir tables/] [--nine-nt-files DIR --tag 9NT]
+```
+
+Edit the JSON to change the selection. `analyze` prints the groups and the fit, `--out-dir` writes every table as CSV,
+`--save` writes a result under `analysis/results/`, and `--nine-nt-files` writes the three 9NT files for the selection.
+
+### Regression
+
+With `OTC_LEGACY_9NT_ROOT` set, `tests/gui/test_real_folder.py` analyses the two sessions processed from raw. The
+default selection of 11/19 with `replicate_label="bead_tether"` reproduces `dfs_summary_9NT.csv` and
+`dfs_lifetime_transform_9NT.csv` byte for byte (both scenarios; 89 events in groups of 20, 31, 21 and 17, and 66 without
+the calibration-flagged Bead_2 rows) and every key of `dfs_fit_9NT.json` exactly, except `constant_force_runs`. The two
+sessions together with session-qualified replicates reproduce the `9Zipper_9NT_combined` files the same way. The
+exclude-calibration-flagged scenario is checked as its own selection. On every Python, `make_rupture_viewer.run_dfs`
+(the unchanged script) run on the same rows must write the same three files.
+
+The Bell–Evans fit starts from `numpy.polyfit` and uses `scipy.optimize.curve_fit`; under the numpy and scipy builds for
+Python 3.10 the original script gives fit values that differ from the stored ones in the last bits. So the exact
+comparison of the fits with the stored files runs on Python 3.11 and later and is skipped on 3.10 with that reason; the
+summary, transform, groups and replicates are compared exactly on every Python, and the script comparison covers the
+fits on 3.10. No tolerance is used.
