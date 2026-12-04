@@ -174,11 +174,23 @@ def _envelope_index(y: np.ndarray, max_points: int) -> np.ndarray:
     return np.asarray(idx, dtype=int)
 
 
+def _first_row_columns(path: Path) -> int:
+    """Number of columns in the first non-empty line, split the way :func:`raw_trace` reads the file."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if line.strip():
+                return len([x for x in re.split(r"[\t ,]+", line.strip()) if x])
+    return 0
+
+
 def raw_trace(dat_path: str | Path, voltage_path: str | Path | None = None, *, max_points: int = 4000) -> dict[str, Any]:
     """A raw ``.dat`` file as plottable series: time, track-1 position (mean of columns 1 and 3, nm), and, when the
     run's ``_Voltage.dat`` is given, its per-sample trap power (mW). Long traces are decimated to about ``max_points``
     points by keeping each bucket's minimum and maximum track-1 position. Nothing is written."""
     dat_path = Path(dat_path)
+    n_cols = _first_row_columns(dat_path)
+    if n_cols < 4:
+        raise ValueError(f"{dat_path.name}: expected at least 4 columns (time and edge-tracker positions), found {n_cols}.")
     d = pd.read_csv(dat_path, sep=r"[\t ,]+", header=None, engine="python", dtype=float,
                     usecols=[0, 1, 3]).to_numpy(float)
     if d.ndim != 2 or d.shape[1] < 3 or len(d) == 0:

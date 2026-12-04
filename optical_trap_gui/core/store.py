@@ -865,6 +865,17 @@ class Session:
             raise EditError("An undo record must say which edit it reverses.")
         if processing_version is not None and processing_version not in self.processing_versions():
             raise EditError(f"Session {self.label!r} has no processing version {processing_version!r}.")
+        refit_record = None
+        if action == "override_event_time":
+            # The moved event is refitted by the processing library before anything is written; an invalid time
+            # refuses the edit. The stored automatic tables are never changed.
+            if processing_version is None:
+                processing_version = self.active_version()
+            new_t = new_value.get("event_time_s") if isinstance(new_value, Mapping) else new_value
+            try:
+                refit_record = self.compute_event_time_refit(bead, tether, run, cycle, new_t, processing_version)
+            except ValueError as exc:
+                raise EditError(str(exc)) from exc
         current = read_parquet(self.edits_path)
         next_id = int(current["edit_id"].max()) + 1 if len(current) else 1
         row = {
@@ -881,8 +892,79 @@ class Session:
         if edit_records(updated.iloc[: len(current)]) != edit_records(current):
             raise EditError("Internal error: appending would have changed earlier edits, so nothing was written.")
         write_parquet(updated, self.edits_path)
+        if refit_record is not None:
+            self._write_refit(next_id, refit_record)
         self.db.refresh_catalog(self.label)
         return next_id
+
+    # ------------------------------------------------------------------ refits of moved event times
+    @property
+    def refits_dir(self) -> Path:
+        return self.dir / "refits"
+
+    def compute_event_time_refit(self, bead: str | None, tether: str | None, run: str | None, cycle: int | None,
+                                 event_time_s: Any, processing_version: str | None) -> dict[str, Any]:
+        """The refit record for moving one cycle's event to ``event_time_s`` in ``processing_version``.
+
+        ``status`` is ``"ok"`` with the inputs, outputs and the automatic values it replaces, or ``"unavailable"`` with
+        the reason (no processing version, a version imported rather than processed from raw, no FE table). A time
+        outside the cycle's search window raises :class:`~optical_trap_gui.core.refit.RefitError`. Nothing is written.
+        """
+        from . import processing as proc
+        from . import refit as rf
+
+        base = {"session": self.label, "processing_version": processing_version, "bead": bead, "tether": tether,
+                "run": run, "cycle": None if cycle is None else int(cycle), "requested_event_time_s": event_time_s,
+                "method": rf.METHOD, "code": _tool_version(), "created": _now()}
+        if processing_version is None or processing_version not in self.processing_versions():
+            return {**base, "status": "unavailable", "reason": "the session has no processing version to refit"}
+        info = self.processing_info(processing_version)
+        settings = (info.get("parameters") or {}).get("settings")
+        if not settings:
+            return {**base, "status": "unavailable",
+                    "reason": f"{processing_version} was imported, not processed from raw, so it has no recorded settings"}
+        names = {t["name"]: t for t in info["tables"]}
+        fe_name = proc.fe_table_name(bead, run) if bead and run else None
+        if fe_name not in names or "cycles" not in names:
+            return {**base, "status": "unavailable", "reason": f"{processing_version} has no FE table {fe_name!r} or no cycles table"}
+        if cycle is None:
+            raise rf.RefitError("A moved event time needs the cycle.")
+        row = rf.find_cycle_row(self.read_table("cycles", processing_version), bead, tether, run, cycle)
+        res = rf.refit_cycle(self.read_table(fe_name, processing_version), row, settings, event_time_s)
+        calib = ((info.get("parameters") or {}).get("calibration") or {}).get(bead)
+        return {**base, "status": "ok", "experiment_type": row.get("experiment_type"),
+                "inputs": {**res["inputs"], "settings": settings, "fe_table": fe_name,
+                           "fe_table_sha256": names[fe_name]["sha256"], "cycles_table_sha256": names["cycles"]["sha256"],
+                           "calibration": calib},
+                "windows": res["windows"], "outputs": res["outputs"], "automatic": rf.automatic_values(row)}
+
+    def _write_refit(self, edit_id: int, record: Mapping[str, Any]) -> Path:
+        path = self.refits_dir / f"edit_{int(edit_id)}.json"
+        if path.exists():
+            raise EditError(f"A refit record for edit {edit_id} already exists; refits are written once.")
+        self.refits_dir.mkdir(parents=True, exist_ok=True)
+        _write_json(path, {"edit_id": int(edit_id), **record})
+        os.chmod(path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        return path
+
+    def refit(self, edit_id: int) -> dict[str, Any] | None:
+        """The refit record kept for an ``override_event_time`` edit, or None."""
+        path = self.refits_dir / f"edit_{int(edit_id)}.json"
+        return _read_json(path) if path.is_file() else None
+
+    def effective_refits(self, processing_version: str | None = None) -> dict[int, dict[str, Any]]:
+        """Refits of effective (not undone) ``override_event_time`` edits, by edit id; optionally only those made on
+        ``processing_version`` with status ``ok``."""
+        out = {}
+        eff = self.edits(effective_only=True)
+        for e in eff[eff["action"] == "override_event_time"].to_dict("records"):
+            r = self.refit(int(e["edit_id"]))
+            if r is None:
+                continue
+            if processing_version is not None and (r.get("status") != "ok" or r.get("processing_version") != processing_version):
+                continue
+            out[int(e["edit_id"])] = r
+        return out
 
     def undo_edit(self, edit_id: int, reason: str) -> int:
         """Add a record that reverses an earlier edit. The earlier edit stays in the history."""

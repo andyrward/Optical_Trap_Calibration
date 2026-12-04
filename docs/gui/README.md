@@ -375,9 +375,12 @@ calibration-flagged rows (the stored "excluding rows with a calibration flag" sc
 
 Each selected session's effective edits are applied to the rows read, without touching the processing version:
 `exclude_run`, `exclude_cycle` and `exclude_event` drop the rows; `mark_no_event` and `mark_already_open` clear the event;
-`flag_calibration` marks the bead's rows as calibration-flagged; `override_event_time` drops the cycle (it needs
-reprocessing). An edit made on a different processing version than the one selected is not applied and is listed as
-needing review. Every edit and its effect is stored with the result.
+`flag_calibration` marks the bead's rows as calibration-flagged. An `override_event_time` edit uses its refit (PR 8):
+the row takes the refitted event time, rupture force and loading rate (or, for a constant-force cycle, lifetime and
+hold mean force), and the refit's inputs, outputs, code version and processing version are stored with the edit in
+`analysis.json`. An `override_event_time` edit without a refit (for example on a version imported from the legacy
+outputs, which has no recorded settings) still drops the cycle. An edit made on a different processing version than
+the one selected is not applied and is listed as needing review. Every edit and its effect is stored with the result.
 
 ### Results and presets
 
@@ -420,7 +423,7 @@ fits on 3.10. No tolerance is used.
 
 ## Local app (PR 7)
 
-PR 7 adds a local web app on top of the library: a Settings screen, the import staging screen and the calibration screen. The app only calls the library, so every rule above (view before approve, required reasons, refused changed files, each bead's own calibration, nothing in the master store before commit) applies in the app as well. Processing and analysis screens come in later pull requests.
+PR 7 adds a local web app on top of the library: a Settings screen, the import staging screen and the calibration screen. The app only calls the library, so every rule above (view before approve, required reasons, refused changed files, each bead's own calibration, nothing in the master store before commit) applies in the app as well. PR 8 adds the processing screen and the trace viewer; the analysis screen comes in a later pull request.
 
 ### Launch on a Mac
 
@@ -463,3 +466,25 @@ Use a scratch database folder (not the Dropbox one) for a first try: `otc-gui --
 ### Tests
 
 `tests/gui/test_server.py` and `tests/gui/test_server_helpers.py` drive the routes with FastAPI's TestClient on synthetic folders and run in CI. `tests/gui/test_real_folder.py -k pr7` runs the same routes on the 11/19 and 12/02 folders when `OTC_LEGACY_9NT_ROOT` is set; it uses a temporary database and does not touch Dropbox.
+
+## Trace viewer, processing screen and overrides (PR 8)
+
+PR 8 adds two screens to the local app and the refit of a moved event time to the library. As before, every number comes from the library; the browser draws it.
+
+### Processing screen
+
+Choose a session and a staging import (or press **Process again** to start a new staging import of the session's raw folder, starting from the active version's settings). The settings form shows the values saved for the import, with the library's defaults as a hint on each field; every value is your choice. Saving changed settings withdraws approvals of runs processed with the old settings, so those runs must be processed again; a commit that mixes settings is refused by the library. Tick the runs to process, then **View and process selected**, **Approve selected** and **Commit approved runs**. A run is processed only with its own bead's committed calibration. Each commit writes a new immutable processing version: runs processed again replace their rows, the other runs are carried forward unchanged, and earlier versions are never changed. The versions panel shows each version's source, runs added or replaced, the version it carried forward from and whether its checksums verify, and lets you choose the active version.
+
+### Trace viewer
+
+Open a run from the processing screen (stored runs, `#/trace?session=…&version=…&bead=…&run=…`) or the import screen (staged runs, before approval, `#/trace?import=…&item=…`). The top plot shows the whole run's force, extension and trap power against time, with cycle bounds shaded; long runs are drawn as the minimum and maximum of each bucket, and zooming reloads the window at full detail. For the chosen cycle, three plots show force against time, extension against time and force against extension, with the search window, the automatic event, the rupture-force window, the loading-rate window and fitted line, and, for constant-force cycles, the hold start. The windows are computed by the same library code as processing (the refit code at the automatic event time), and the screen says whether they reproduce the stored rupture force and loading rate exactly. A constant-force hold that survived is shown as "survived, no lifetime". The header shows the bead's calibration version and flag; the provenance block shows the raw files with their SHA-256, the processing version, the FE table and its checksum, the code version and the settings. **show raw trace** draws the run's raw track-1 position and trap power from the raw file, which is checked against its recorded SHA-256 first.
+
+### Overrides and the refit of a moved event time
+
+Accepting the automatic call writes nothing. For a stored run, an override is recorded with its action (move the event time, exclude the cycle or event, mark no event, mark already open, exclude the run, flag the calibration), a required reason and the processing version it was made on. The cycle number is used as the event key, since each cycle has at most one event. Clicking the force plot fills in a new event time. An undo is a new record with its own reason; the history keeps both.
+
+When the event time is moved, the library refits the cycle before the edit is written: it rebuilds the cycle's search-window indices from the times stored in the cycle row, and calls `processing.loading_fit` on the version's stored full FE trace with the version's recorded settings and the bead's own calibration, exactly as `RunProcessor` does. The result is the new rupture force (mean measured force over the rupture window before the event) and the loading rate fitted to the measured force before the event. For a constant-force cycle the lifetime is recomputed from the hold start (when the moved event is at or after it) together with the hold mean force; constant-force cycles have no loading rate, as in processing. A time outside the cycle's search window is refused and nothing is written. The refit is kept as a write-once record, `sessions/<session>/refits/edit_<id>.json`, linked to the edit id and the processing version, with its inputs (settings, FE table and cycles table checksums, calibration), windows, outputs, the automatic values it replaces, and the code version. The stored cycles and rupture tables are never changed. The viewer shows the refit next to the automatic call. The QC flags of a refitted row stay those of the automatic call. An override made on another processing version is shown as needing review and is not applied.
+
+### Tests
+
+`tests/gui/test_trace_processing.py` covers the FE trace windows and decimation, staged runs viewed and processed before approval, the calibration rule, settings and approvals, processing again (a new version, the old one unchanged), overrides, the refit (at the automatic time it reproduces the stored values exactly; a moved time gives the expected window; an out-of-window time is refused; tables stay byte-identical; undo removes the effect), analysis with a refit, and the routes, on synthetic folders in CI. `tests/gui/test_real_folder.py -k pr8` processes 12/02 Bead_2 `tether1_ppt_1000` through the routes, compares it with the stored results, refits every event at its automatic time (reproducing the stored rupture force, loading rate, r² and window exactly), and processes it again with a changed setting while v001 stays unchanged; on 11/19 it checks the Bead_2 calibration flag and the survived Bead_3 hold.

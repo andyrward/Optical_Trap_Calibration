@@ -433,7 +433,20 @@ def run_dfs(rows, groups: Sequence[RateGroup], *, dF=1.0, min_dz=20.0, min_n=3, 
 
 
 # ============================================================================ rows from the store
-_EDIT_DROP = ("exclude_run", "exclude_cycle", "exclude_event", "override_event_time")
+_EDIT_DROP = ("exclude_run", "exclude_cycle", "exclude_event", "override_event_time")  # override: dropped only without a refit
+
+
+def _apply_refit(row: dict, refit: Mapping[str, Any], digits) -> None:
+    """Put a moved-event refit's values into a selected row: the rounded row values and the full-precision ``_raw``."""
+    out = refit["outputs"]
+    raw = dict(row["_raw"])
+    for k, v in out.items():
+        raw[k] = np.nan if v is None and k not in ("censored",) else v
+        if k == "censored":
+            row["censored"] = v if isinstance(v, bool) else None
+        else:
+            row[k] = _sig(v, digits)
+    row["_raw"] = raw
 
 
 def _sig(v, digits):
@@ -508,6 +521,7 @@ def load_rows(db: "Database", sel: Selection) -> tuple[list[dict], dict, list[di
         if "censored" in tab.columns:
             tab["censored"] = tab["censored"].map(_to_bool)
         edits = sess.edits(effective_only=True) if sel.apply_edits else sess.edits().iloc[0:0]
+        refits = sess.effective_refits(version) if sel.apply_edits else {}
         edits = edits[edits["action"] != "undo"]
         live = []
         for e in edits.to_dict("records"):
@@ -539,7 +553,10 @@ def load_rows(db: "Database", sel: Selection) -> tuple[list[dict], dict, list[di
                 if not _edit_matches(e, row):
                     continue
                 act = e["action"]
-                if act in _EDIT_DROP:
+                refit = refits.get(int(e["edit_id"])) if act == "override_event_time" else None
+                if refit is not None:
+                    _apply_refit(row, refit, sel.input_sig_digits)
+                elif act in _EDIT_DROP:
                     dropped = True
                 elif act == "mark_no_event":
                     row["event"] = False
@@ -551,8 +568,13 @@ def load_rows(db: "Database", sel: Selection) -> tuple[list[dict], dict, list[di
                     if rec["edit_id"] == e["edit_id"] and rec["session"] == session:
                         rec["effect"] = ("cycle excluded" if act in ("exclude_cycle", "exclude_event") else
                                          "run excluded" if act == "exclude_run" else
-                                         "cycle excluded (an event-time override needs reprocessing)" if act == "override_event_time" else
+                                         "refit applied: event moved, rupture force and loading rate (or lifetime) "
+                                         "recomputed by the processing library" if refit is not None else
+                                         "cycle excluded (no refit available for this event-time override)" if act == "override_event_time" else
                                          act)
+                        if refit is not None:
+                            rec["refit"] = {k: refit.get(k) for k in ("status", "processing_version", "method", "code",
+                                                                      "created", "inputs", "outputs", "automatic")}
                         rec.setdefault("n_rows", 0)
                         rec["n_rows"] += 1
             if dropped:

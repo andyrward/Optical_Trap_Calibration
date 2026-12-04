@@ -1,3 +1,4 @@
+import { showProcessing, showTrace, traceLink, wireProcessing, wireTrace } from "./runs.js";
 // Front end for the local experiment-database app. Every action calls a JSON route that calls the library
 // (StagingImport, Session, Database); no import or calibration rule is decided here.
 const $ = (id) => document.getElementById(id);
@@ -130,6 +131,9 @@ async function drawTrace(id) {
 }
 function renderProposal(it) {
   const p = it.payload; const el = $("proposal");
+  const link = $("item-trace-link");
+  link.hidden = !(p && p.kind === "raw_run");
+  if (!link.hidden) link.href = traceLink({ import: cur.importId, item: it.id });
   if (!p) { el.innerHTML = `<p class="status info">Not processed yet.</p>`; return; }
   let html = `<h4>Proposal (${esc(p.kind)})</h4><p>${esc(p.detail || p.error || "")}</p>`;
   if (p.fit) { const f = p.fit;
@@ -217,14 +221,17 @@ $("cal-session").onchange = (e) => openCalSession(e.target.value);
 // ------------------------------------------------------------------ router
 async function render() {
   const { view, params } = route();
-  for (const v of ["settings", "import", "calibration"]) $("view-" + v).hidden = v !== view;
+  for (const v of ["settings", "import", "calibration", "processing", "trace"]) $("view-" + v).hidden = v !== view;
   for (const a of document.querySelectorAll("nav a")) a.classList.toggle("active", a.dataset.view === view);
   try {
     if (view === "settings") await showSettings();
     else if (view === "calibration") await showCalibration(params);
+    else if (view === "processing") await showProcessing(params, await loadStatus());
+    else if (view === "trace") await showTrace(params);
     else await showImport(params);
-  } catch (e) { say(view === "settings" ? "settings-status" : view === "calibration" ? "cal-status" : "import-status", e.message, "err"); }
+  } catch (e) { say({ settings: "settings-status", calibration: "cal-status", processing: "pr-status", trace: "tv-status" }[view] || "import-status", e.message, "err"); }
   document.body.dataset.ready = "1";
 }
+wireProcessing(); wireTrace();
 window.addEventListener("hashchange", render);
 render();

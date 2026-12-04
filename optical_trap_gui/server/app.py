@@ -28,7 +28,7 @@ from .. import __version__
 from ..core import CalibrationMissing, Database, StagingError, StagingImport, list_imports
 from ..core import config as cfg
 from ..core.manifest import RawFileError
-from ..core.store import SCHEMA_VERSION
+from ..core.store import SCHEMA_VERSION, ProcessingVersionError
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
@@ -128,6 +128,10 @@ def create_app(db_root: str | Path | None = None, *, config_path: str | Path | N
 
     @app.exception_handler(RawFileError)  # e.g. a remap target whose files do not match the manifest
     async def _raw_file(_: Request, exc: Exception):
+        return _err(exc, 409)
+
+    @app.exception_handler(ProcessingVersionError)
+    async def _version(_: Request, exc: Exception):
         return _err(exc, 409)
 
     @app.exception_handler(FileNotFoundError)
@@ -342,6 +346,8 @@ def create_app(db_root: str | Path | None = None, *, config_path: str | Path | N
             raise FileNotFoundError(f"No PSD arrays for {session} {bead} {version or 'active'}.")
         return _psd(df)
 
+    from .runs import register as register_runs  # trace viewer, processing screen, versions, overrides (PR 8)
+    register_runs(app, state)
     return app
 
 
