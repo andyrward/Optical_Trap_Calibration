@@ -184,6 +184,22 @@ def test_rupture_table_and_summary(raw):
     assert abs(row["median_loading_rate_pn_s"] / 12.0 - 1) <= LR_REL_TOL
 
 
+def test_cycles_csv_roundtrip_parses_boolean_tokens():
+    cycles = pd.DataFrame({
+        "event": [True, False],
+        "censored": [True, np.nan],
+        "already_open": [False, True],
+        "no_event": [False, True],
+        "big_drop_flag": [True, False],
+    })
+    d = proc.cycles_csv_roundtrip(cycles)
+    assert d["event"].tolist() == [True, False]
+    assert d["already_open"].tolist() == [False, True]
+    assert d["no_event"].tolist() == [False, True]
+    assert d["big_drop_flag"].tolist() == [True, False]
+    assert d["censored"].tolist()[0] is True and pd.isna(d["censored"].tolist()[1])
+
+
 def test_qc_figures_are_drawn_on_demand(raw, tmp_path):
     res = run(raw, "tether1_ppt_1000", "puppet", "dynamic")
     c = res.cycles_frame()

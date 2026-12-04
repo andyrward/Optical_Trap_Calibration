@@ -372,10 +372,11 @@ class RunProcessor:
             df = read_puppet(dat, stiffness=kpm, dv_threshold=P["dv_threshold"])
             t = df.time_s.to_numpy(); V = df.voltage_v.to_numpy(); t1 = df.trap1_nm.to_numpy(); k = df.k_eff.to_numpy(); valid = df.valid.to_numpy(bool)
             _check_stiffness(k, kpm, dat)
+            dt = float(np.median(np.diff(t)))
             sch = pr["puppet_schedule"]; Vtop = sch[0]["target_v"]; V3 = sch[2]["target_v"]
             tops = [(s, e) for s, e in contiguous(np.abs(V - Vtop) < P["top_hold_tol_v"]) if e - s >= P["min_top_hold_samples"]]
             cyc = np.full(len(df), -1); ref = np.full(len(df), np.nan)
-            nz = int(P["zero_window_s"] / np.median(np.diff(t)))
+            nz = int(P["zero_window_s"] / dt)
             refs = []
             for c, (s, e) in enumerate(tops):
                 zs = max(s, e - nz); m = np.arange(zs, e); m = m[valid[m]]; r = float(np.mean(t1[m])); refs.append(r)
@@ -463,7 +464,7 @@ class RunProcessor:
                     settle = hs + P["hold_settle_s"]
                     if ev is not None and tv[ev] >= hs:
                         row["lifetime_s"] = float(tv[ev] - hs); row["censored"] = False
-                        m = (tv >= settle) & (tv < tv[ev] - P["rup_win"][1] * 0.00071)
+                        m = (tv >= settle) & (tv < tv[ev] - P["rup_win"][1] * dt)
                         row["hold_mean_force_pn"] = float(np.mean(Fv[m])) if m.any() else np.nan
                         m2 = (tv > tv[ev] + 0.05) & (tv <= he); row["hold_force_after_event_pn"] = float(np.mean(Fv[m2])) if m2.any() else np.nan
                     elif ev is not None:
@@ -585,7 +586,20 @@ def cycles_csv_roundtrip(cycles: pd.DataFrame) -> pd.DataFrame:
     buf = io.StringIO()
     cycles.to_csv(buf, index=False)
     buf.seek(0)
-    return pd.read_csv(buf)
+    boolean_columns = ("event", "censored", "already_open", "no_event", "big_drop_flag")
+    dtype = {column: "object" for column in boolean_columns if column in cycles.columns}
+    d = pd.read_csv(buf, dtype=dtype)
+    for column in boolean_columns:
+        if column not in d.columns:
+            continue
+        d[column] = d[column].map(
+            lambda value: True if isinstance(value, str) and value.strip().lower() == "true"
+            else False if isinstance(value, str) and value.strip().lower() == "false"
+            else value
+        )
+        if d[column].notna().all():
+            d[column] = d[column].astype(bool)
+    return d
 
 
 def build_rupture_tables(cycles: pd.DataFrame, session: str) -> tuple[pd.DataFrame, pd.DataFrame]:
