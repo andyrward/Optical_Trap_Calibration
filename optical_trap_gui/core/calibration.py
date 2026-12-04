@@ -96,8 +96,12 @@ def evaluate_flags(record: dict[str, Any], s: CalibrationSettings) -> list[str]:
     return out
 
 
-def _validate_calibration_bead(bead: str, cal_rel: str) -> None:
-    """Reject an obvious bead-folder/calibration-name mismatch."""
+def check_calibration_bead(bead: str, cal_rel: str) -> None:
+    """Reject an obvious bead mismatch between a calibration file and the bead it is used for.
+
+    Both a ``Bead_N`` folder in the path and a ``BeadN...`` / ``Bead_N...`` prefix on a file name with no bead folder
+    (for example ``Bead1_Cal100mw.dat``) are checked, so a file-name-only calibration cannot be attached to another bead.
+    """
     bead_key = re.sub(r"[^a-z0-9]", "", bead.lower())
     cal_path = Path(cal_rel)
     for part in cal_path.parts[:-1]:
@@ -106,6 +110,14 @@ def _validate_calibration_bead(bead: str, cal_rel: str) -> None:
             raise CalibrationError(
                 f"Calibration file {cal_rel!r} belongs to bead-folder {part!r}, not requested bead {bead!r}."
             )
+    m = re.match(r"(bead)[_\s-]*(\d+)(?!\d)", cal_path.name, re.IGNORECASE)
+    if m and f"bead{int(m.group(2))}" != re.sub(r"bead0*(\d)", r"bead\1", bead_key):
+        raise CalibrationError(
+            f"Calibration file name {cal_path.name!r} names bead {m.group(0)!r}, not requested bead {bead!r}."
+        )
+
+
+_validate_calibration_bead = check_calibration_bead
 
 
 def calibrate_bead(session: str, bead: str, raw_root: str | Path, cal_rel: str,
