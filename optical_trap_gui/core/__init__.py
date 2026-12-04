@@ -21,9 +21,16 @@ from .calibration import (
     write_psd_figure,
 )
 from .processing import ProcessingError, ProcessingSettings, RunProcessor, build_rupture_tables, plot_cycle, process_session
+from .analysis import AnalysisError, AnalysisResult, RateGroup, Selection, analyse, default_selection
 from .staging import STATUSES, StagedFileChanged, StagingError, StagingImport, list_imports
 
 __all__ = [
+    "AnalysisError",
+    "AnalysisResult",
+    "RateGroup",
+    "Selection",
+    "analyse",
+    "default_selection",
     "ALLOWED_EDIT_ACTIONS",
     "CONFIG_ENV_VAR",
     "CalibrationError",

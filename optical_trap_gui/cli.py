@@ -1,8 +1,10 @@
 """Command line for the staged import (scan, list, preview, process, label, approve, reject, skip, commit), calibrations,
-and processed results (cycle tables and on-demand QC figures).
+processed results (cycle tables and on-demand QC figures), and analyses of an explicit selection (``analysis-selection``,
+``analyze``).
 
 Run it as ``python -m optical_trap_gui.cli --help``. Every command that changes anything works on a staging import,
-and only ``commit`` writes to the master store. ``cycles`` and ``qc-plot`` only read the store.
+and only ``commit`` writes to the master store. ``cycles`` and ``qc-plot`` only read the store; ``analyze`` reads it and, with ``--save``, writes a new result
+under ``<db>/analysis/results/``.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from .core import Database, StagingError, StagingImport, list_imports
 from .core import rawfiles as rf
 from .core.calibration import CalibrationSettings
 from .core import processing as proc
+from .core import analysis as ana
 
 
 def _db(args: argparse.Namespace, *, create: bool = False) -> Database:
@@ -157,7 +160,58 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--cycle", type=int, action="append", help="Cycle number (repeatable; default: every cycle of the run).")
     s.add_argument("--version", help="Processing version (default: the active one).")
     s.add_argument("--out-dir", required=True, help="Figures are written to <out-dir>/<qc_plot path of each cycle>.")
+    s = sub.add_parser("analysis-selection", help="Write the offered default selection for these sessions to a JSON file, to edit before analyze.")
+    s.add_argument("--session", required=True, action="append", help="Session label (repeatable).")
+    s.add_argument("--version", action="append", default=[], metavar="SESSION=VERSION",
+                   help="Processing version of a session (default: its active version).")
+    s.add_argument("--name", default="")
+    s.add_argument("--out", required=True, help="Path of the selection JSON to write.")
+    s = sub.add_parser("analyze", help="Run DFS, the lifetime transform and constant-force lifetimes on a selection JSON.")
+    s.add_argument("--selection", required=True, help="Selection JSON (see analysis-selection).")
+    s.add_argument("--save", action="store_true", help="Write the result to <db>/analysis/results/<time>_<name>/.")
+    s.add_argument("--name", help="Result name (default: the selection's name).")
+    s.add_argument("--out-dir", help="Also write every result table as CSV (full precision) to this folder.")
+    s.add_argument("--nine-nt-files", metavar="DIR", help="Also write the 9NT-style dfs_summary/dfs_lifetime_transform/"
+                   "dfs_fit files for this selection, its calibration-flag exclusion and its unweighted fit, to DIR.")
+    s.add_argument("--tag", default="9NT", help="File tag for --nine-nt-files (default 9NT).")
     return p
+
+
+def _analyze(db: Database, args: argparse.Namespace, out) -> None:
+    sel = ana.Selection.from_dict(json.loads(Path(args.selection).read_text()))
+    res = ana.analyse(db, sel)
+    saved = ana.save_result(db, res, args.name) if args.save else None
+    if args.out_dir:
+        od = Path(args.out_dir)
+        od.mkdir(parents=True, exist_ok=True)
+        for name, df in res.tables().items():
+            df.to_csv(od / f"{name}.csv", index=False)
+        (od / "analysis.json").write_text(json.dumps(ana._jsonable(res.record()), indent=1, default=str))
+    if args.nine_nt_files:
+        d, e, u = (ana.analyse(db, s) for s in ana.nine_nt_selections(sel))
+        f = ana.nine_nt_dfs_files(d, e, u)
+        od = Path(args.nine_nt_files)
+        od.mkdir(parents=True, exist_ok=True)
+        (od / f"dfs_summary_{args.tag}.csv").write_bytes(f["summary"])
+        (od / f"dfs_lifetime_transform_{args.tag}.csv").write_bytes(f["transform"])
+        (od / f"dfs_fit_{args.tag}.json").write_text(json.dumps(f["fit"], indent=1, allow_nan=False))
+    if out:
+        out({**ana._jsonable(res.record()), "saved": str(saved) if saved else None})
+        return
+    print(f"{res.n_rows} selected rows; sessions {', '.join(f'{k} {v}' for k, v in sel.sessions.items())}")
+    g = res.groups_table()
+    print(_table(g.to_dict("records"), ["rate", "n", "n_replicates", "median_lr", "median_F", "fstar", "bandwidth", "used", "note"]))
+    fit = res.dfs["fit"]
+    if fit and not fit.get("bad"):
+        print(f"Bell-Evans: f_beta = {fit['f_beta_pn']:.4g} +/- {fit['f_beta_se_pn']:.2g} pN, koff = {fit['koff_per_s']:.4g} "
+              f"+/- {fit['koff_se_per_s']:.2g} /s, x_beta = {fit['x_beta_nm']:.4g} nm ({fit['n_groups']} groups)")
+    else:
+        print(f"Bell-Evans: {fit['bad'] if fit else 'not fitted (fewer than two groups meet the minimum n)'}")
+    print(f"constant-force ruptured lifetimes: {len(res.constant)}")
+    for e in res.edits:
+        print(f"edit {e['edit_id']} ({e['session']} {e['action']}): {e['effect']}")
+    if saved:
+        print(f"saved: {saved}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -181,6 +235,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(_table([_row(i) for i in imp.items()], ["id", "kind", "status", "type", "rate", "flags"]))
             return 0
         db = _db(args)
+        if args.cmd == "analysis-selection":
+            vs = {}
+            for v in args.version:
+                k, _, val = v.partition("=")
+                vs[k] = val
+            sel = ana.default_selection(db, args.session, versions=vs, name=args.name)
+            Path(args.out).write_text(json.dumps(sel.to_dict(), indent=1))
+            print(json.dumps(sel.to_dict(), indent=2) if out else f"wrote {args.out}")
+            return 0
+        if args.cmd == "analyze":
+            _analyze(db, args, out)
+            return 0
         if args.cmd == "calibration":
             sess = db.session(args.session)
             rec = sess.active_calibration(args.bead)
