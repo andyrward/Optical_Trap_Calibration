@@ -8,6 +8,7 @@ JSON error with the library's own message.
 from __future__ import annotations
 
 import argparse
+import inspect
 import math
 import subprocess
 import sys
@@ -103,7 +104,12 @@ def _beads(s) -> list[str]:
 def create_app(db_root: str | Path | None = None, *, config_path: str | Path | None = None,
                local_overrides_path: str | Path | None = None) -> FastAPI:
     state = AppState(db_root, config_path, local_overrides_path)
-    app = FastAPI(title="Optical trap experiment database", version=__version__)
+    kw: dict[str, Any] = {}
+    if "telemetry" in inspect.signature(FastAPI).parameters:
+        # A local single-user app sends no telemetry. Turning FastAPI's native OpenTelemetry hooks off also avoids an
+        # incompatibility between some FastAPI and opentelemetry-api releases (seen in CI with opentelemetry-api 1.46).
+        kw["telemetry"] = {"tracing": False, "metrics": False, "logs": False}
+    app = FastAPI(title="Optical trap experiment database", version=__version__, **kw)
     app.state.otc = state
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     templates = Jinja2Templates(directory=str(HERE / "templates"))
