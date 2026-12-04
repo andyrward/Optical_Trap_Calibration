@@ -44,12 +44,32 @@ _BOOL_FIELDS = ("include_cal_flagged", "include_qc_flagged", "weighted_fit", "ap
 def _selection(body: dict) -> A.Selection:
     """The selection sent, as a Selection. A malformed one (a yes/no field that is not true or false, a number that is
     not a number, a rate group without its rates) is refused with a 400 and a message, never a server error."""
+    if not isinstance(body, dict):
+        raise ValueError("The request body must be an object.")
     d = body.get("selection") or {}
     if not isinstance(d, dict):
         raise ValueError("The selection must be an object.")
     for k in _BOOL_FIELDS:
         if k in d and not isinstance(d[k], bool):
             raise ValueError(f"{k} must be true or false, not {d[k]!r}.")
+    import math
+    for k in ("min_dz_nm", "min_pre_event_extension_nm", "hold_force_bin_pn"):
+        if k in d and d[k] is not None:
+            v = d[k]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                raise ValueError(f"{k} must be a number or null, not {v!r}.")
+            if k == "hold_force_bin_pn" and v <= 0:
+                raise ValueError("hold_force_bin_pn must be positive or null.")
+    for k in ("bin_width_pn", "kbt_pn_nm"):
+        if k in d:
+            v = d[k]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
+                raise ValueError(f"{k} must be a positive number, not {v!r}.")
+    for k in ("min_n_fit", "replicate_min_n_kde", "input_sig_digits"):
+        if k in d and d[k] is not None:
+            v = d[k]
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ValueError(f"{k} must be a positive whole number or null.")
     try:
         return A.Selection.from_dict(d)
     except A.AnalysisError:
@@ -72,8 +92,13 @@ def register(app: FastAPI, state) -> None:
 
     @app.post("/api/analysis/split-rate-group")
     def split(body: dict = Body(...)):
+        if not isinstance(body, dict):
+            raise ValueError("The request body must be an object.")
         rate = body.get("rate")
-        if isinstance(rate, bool) or not isinstance(rate, (int, float, str)) or not str(rate).strip().lstrip("-").isdigit():
+        if isinstance(rate, bool) or not isinstance(rate, (int, float, str)):
+            raise ValueError("Give the commanded rate to split as a whole number, for example 100.")
+        text = str(rate).strip()
+        if not text or (text.startswith("-") and not text[1:].isdigit()) or (not text.startswith("-") and not text.isdigit()):
             raise ValueError("Give the commanded rate to split as a whole number, for example 100.")
         try:
             groups = [A.RateGroup.from_dict(g) for g in body.get("rate_groups") or []]

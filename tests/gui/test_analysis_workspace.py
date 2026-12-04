@@ -126,7 +126,8 @@ def test_malformed_requests_are_refused_with_a_message_not_a_server_error(client
     assert r.status_code == 400 and "rate group" in r.json()["error"]
     full = _sel(wdb).to_dict()
     for k, v in (("include_cal_flagged", None), ("weighted_fit", "yes"), ("min_n_fit", None), ("bin_width_pn", None),
-                 ("rate_groups", [{"label": 1}])):
+                 ("kbt_pn_nm", None), ("replicate_min_n_kde", None),
+                 ("hold_force_bin_pn", -1), ("rate_groups", [{"label": 1}])):
         for route in ("/api/analysis/run", "/api/analysis/results"):
             r = client.post(route, json={"selection": {**full, k: v}, "name": "x"})
             assert r.status_code == 400 and r.json()["error"], (k, route)
