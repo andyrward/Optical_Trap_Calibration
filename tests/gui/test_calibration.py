@@ -90,6 +90,20 @@ def test_psd_figure_and_caption(fits, tmp_path):
         assert needle in cap
 
 
+def test_mismatched_bead_folder_is_rejected(tmp_path):
+    write_cal(tmp_path / "Bead_2", seed=1, n=4096)
+    with pytest.raises(CalibrationError, match="belongs to bead-folder .*Bead_2.*Bead_3"):
+        calibrate_bead("s", "Bead_3", tmp_path, "Bead_2/cal100mw.dat")
+
+
+def test_sample_rate_comes_from_psd_frequency_grid(fits):
+    _, res = fits[1]["b"]
+    fr = res.psd["freq_hz"].to_numpy()
+    ndata = res.record["n_samples"] // res.record["setting_blocks"]
+    df = fr[1] - fr[0]
+    assert res.record["sample_rate_hz"] == pytest.approx(ndata * df)
+
+
 def test_missing_files_raise(tmp_path):
     write_cal(tmp_path, seed=1, n=4096)
     with pytest.raises(CalibrationError, match="missing"):

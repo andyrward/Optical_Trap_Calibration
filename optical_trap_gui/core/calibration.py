@@ -13,6 +13,7 @@ with another bead's calibration. Every fit can be drawn as a PSD-fit PNG (:func:
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -95,10 +96,23 @@ def evaluate_flags(record: dict[str, Any], s: CalibrationSettings) -> list[str]:
     return out
 
 
+def _validate_calibration_bead(bead: str, cal_rel: str) -> None:
+    """Reject an obvious bead-folder/calibration-name mismatch."""
+    bead_key = re.sub(r"[^a-z0-9]", "", bead.lower())
+    cal_path = Path(cal_rel)
+    for part in cal_path.parts[:-1]:
+        part_key = re.sub(r"[^a-z0-9]", "", part.lower())
+        if re.fullmatch(r"bead[_\s-]*\d+", part, re.IGNORECASE) and part_key != bead_key:
+            raise CalibrationError(
+                f"Calibration file {cal_rel!r} belongs to bead-folder {part!r}, not requested bead {bead!r}."
+            )
+
+
 def calibrate_bead(session: str, bead: str, raw_root: str | Path, cal_rel: str,
                    settings: CalibrationSettings | None = None) -> CalibrationResult:
     """Fit one bead's own calibration file (``cal_rel`` under ``raw_root``). Nothing is written."""
     s = settings or CalibrationSettings()
+    _validate_calibration_bead(bead, cal_rel)
     f = Path(raw_root) / cal_rel
     vf = f.with_name(f.stem + "_Voltage.dat")
     if not f.is_file():
@@ -119,7 +133,9 @@ def calibrate_bead(session: str, bead: str, raw_root: str | Path, cal_rel: str,
     raw, clean = _fit(x, s), _fit(xc, s)
     var = float(np.var(detrend(xc)))
     kq = s.kbt_pn_nm / var
-    dt = float(np.median(np.diff(d[:, 0])))
+    ndata = len(xc) // s.blocks
+    df = float(clean["fr"][1] - clean["fr"][0]) if len(clean["fr"]) > 1 else 0.0
+    sample_rate_hz = float(ndata * df) if df > 0 else 0.0
     vol_rel = str(Path(cal_rel).with_name(vf.name).as_posix())
     rec: dict[str, Any] = {
         "session": session, "bead": bead, "file": Path(cal_rel).as_posix(), "voltage_file": vol_rel,
@@ -128,7 +144,7 @@ def calibrate_bead(session: str, bead: str, raw_root: str | Path, cal_rel: str,
         "gamma_clean": clean["gamma"], "fc_clean_hz": clean["fc"], "k_pn_nm_clean": clean["k"],
         "k_per_mw_clean": clean["k"] / power, "rms_log10_clean": clean["rms"],
         "x_sd_clean_nm": float(np.sqrt(var)), "k_equipartition_pn_nm": float(kq), "k_per_mw_equipartition_clean": kq / power,
-        "equipartition_over_psd": float(kq / clean["k"]), "n_samples": int(len(x)), "sample_rate_hz": 1.0 / dt,
+        "equipartition_over_psd": float(kq / clean["k"]), "n_samples": int(len(x)), "sample_rate_hz": sample_rate_hz,
         "gamma_at_lower_bound": bool(clean["gamma"] <= s.gamma_lower_bound * 1.0001),
         "sensitivity": SENSITIVITY_NOTE, "track": 1, "method": "toolbox aliased-Lorentzian PSD fit, track 1, sentinel-interpolated",
         "source": "raw_fit", "file_sha256": sha256_file(f), "voltage_sha256": sha256_file(vf),

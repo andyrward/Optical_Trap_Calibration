@@ -549,7 +549,7 @@ class Session:
         return normalize_inventory_run_types(read_parquet(self.inventory_path))
 
     def read_calibration(self) -> pd.DataFrame:
-        """Calibration records keyed by (session, bead)."""
+        """Read all immutable calibration records, including per-bead versioned rows (`cal_version`)."""
         if not self.calibration_path.is_file():
             return pd.DataFrame({"session": pd.Series(dtype="object"), "bead": pd.Series(dtype="object"),
                                  "cal_version": pd.Series(dtype="object"), "cal_flag": pd.Series(dtype="object")})
