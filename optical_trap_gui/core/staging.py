@@ -515,6 +515,25 @@ class StagingImport:
             return None
         return read_parquet(self.dir / rel / "psd.parquet")
 
+    def _raw_run_payload_dir(self, item_id: str) -> Path:
+        it = self._item(item_id)
+        p = it.get("payload") or {}
+        if p.get("kind") != "raw_run":
+            raise StagingError(f"{item_id!r} has no processed run proposal yet. Process it first.")
+        changed = self.changed_files(item_id)
+        if changed:
+            raise StagedFileChanged(f"Raw file(s) changed since the scan: {', '.join(changed)}. Scan again.")
+        return self.dir / p["dir"]
+
+    def payload_fe(self, item_id: str) -> pd.DataFrame:
+        """The full FE table of a run's last ``process`` (the staged proposal). Refused if a raw file changed."""
+        return read_parquet(self._raw_run_payload_dir(item_id) / "fe.parquet")
+
+    def payload_cycles(self, item_id: str) -> pd.DataFrame:
+        """The cycle rows of a run's last ``process`` (empty for runs without cycles). Refused if a raw file changed."""
+        path = self._raw_run_payload_dir(item_id) / "cycles.parquet"
+        return read_parquet(path) if path.is_file() else pd.DataFrame()
+
     def plot(self, item_id: str, out: str | Path | None = None) -> Path:
         """Write the PSD-fit PNG for a calibration item and return its path. The item's status is not changed."""
         it = self._item(item_id)

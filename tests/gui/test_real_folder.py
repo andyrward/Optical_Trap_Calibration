@@ -551,3 +551,94 @@ def test_real_pr7_app_commit_1202_bead_2_calibration_and_read_it_back(tmp_path):
     _app(c, iid, "preview", run)
     p = _app(c, iid, "process", run)
     assert p.status_code == 200 and p.json()["payload"]["calibration"]["bead"] == "Bead_2", p.text
+
+
+# ---------------------------------------------------------------- trace viewer, processing, overrides and refit (PR 8)
+def _pr8_client_with_csv_calibration(tmp_path, session, raw, cal):
+    """The app on a scratch database, with the session's stored per-bead calibration CSV rows committed as each bead's
+    own calibration (so processing reproduces the stored tables exactly)."""
+    c = _app_client(tmp_path)
+    db = Database.open(tmp_path / "otc_db", local_overrides_path=tmp_path / "local_overrides.json")
+    sess = db.add_session(session, raw, files=[])
+    for rec in cal.values():
+        sess.add_calibration_version(rec)
+    return c, db
+
+
+def _tree(path):
+    import hashlib
+    return {p.relative_to(path).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(Path(path).rglob("*")) if p.is_file()}
+
+
+def test_real_pr8_1202_bead_2_process_view_override_refit_and_reprocess(tmp_path):
+    session, case = "2026-12-02", _processing_cases()["2026-12-02"]
+    c, db = _pr8_client_with_csv_calibration(tmp_path, session, case["raw"], {"Bead_2": case["cal"]["Bead_2"]})
+    iid, items = _app_scan(c, case["raw"], session)
+    run, q = "Bead_2/tether1_ppt_1000", {"bead": "Bead_2", "run": "tether1_ppt_1000"}
+    assert _app(c, iid, "preview", run).status_code == 200
+    assert _app(c, iid, "process", run).status_code == 200
+    staged = pd.DataFrame(c.get(f"/api/imports/{iid}/run", params={"item": run}).json()["cycles"])
+    src = pd.read_csv(case["stored"] / "results" / "_all_cycles_raw.csv", low_memory=False)
+    src = src[(src.bead == "Bead_2") & (src.run == "tether1_ppt_1000")].reset_index(drop=True)
+    assert len(staged) == len(src) == 24 and staged["event"].tolist() == src["event"].tolist()
+    ev = src[src["event"]]
+    st = staged[staged["event"]].reset_index(drop=True)
+    assert st["event_time_s"].tolist() == ev["event_time_s"].tolist()
+    assert st["rupture_force_pn"].tolist() == ev["rupture_force_pn"].tolist()
+    if PY310:  # numpy.polyfit last bits (see test_real_processing_reproduces_full_precision_cycles_exactly)
+        assert st["loading_rate_pn_s"].tolist() == pytest.approx(ev["loading_rate_pn_s"].tolist(), rel=1e-9)
+    else:
+        assert st["loading_rate_pn_s"].tolist() == ev["loading_rate_pn_s"].tolist()
+    for cyc in ev["cycle"]:
+        assert c.get(f"/api/imports/{iid}/marks", params={"item": run, "cycle": int(cyc)}).json()["reproduces_stored"] is True
+    assert _app(c, iid, "approve", run).status_code == 200
+    assert c.post(f"/api/imports/{iid}/commit", json={"items": [run]}).json()["version"] == "v001"
+    sess = db.session(session)
+    v1 = _tree(sess.dir / "processing" / "v001")
+    stored = pd.DataFrame(c.get(f"/api/sessions/{session}/run", params=q).json()["cycles"])
+    fe = c.get(f"/api/sessions/{session}/fe", params={**q, "max_points": 3000}).json()
+    assert fe["n_points"] <= 3000 and len(fe["cycles"]) >= 24
+    assert c.get(f"/api/sessions/{session}/raw-trace", params=q).json()["file"] == "tether1_ppt_1000.dat"
+    base = {"reason": "pr8 smoke", "bead": "Bead_2", "tether": "tether1", "run": "tether1_ppt_1000", "processing_version": "v001"}
+    assert c.post(f"/api/sessions/{session}/edits", json={**base, "action": "exclude_cycle", "cycle": 2}).status_code == 200
+    for row in stored[stored["event"]].to_dict("records"):
+        r = c.post(f"/api/sessions/{session}/edits", json={**base, "action": "override_event_time", "cycle": row["cycle"],
+                                                            "event_id": row["cycle"], "new_value": {"event_time_s": row["event_time_s"]}})
+        assert r.status_code == 200, r.text
+        o = r.json()["refit"]["outputs"]
+        assert o["rupture_force_pn"] == row["rupture_force_pn"] and o["loading_rate_pn_s"] == row["loading_rate_pn_s"], row["cycle"]
+        assert o["lr_r2"] == row["lr_r2"] and o["lr_window_ms"] == row["lr_window_ms"]
+    assert _tree(sess.dir / "processing" / "v001") == v1 and sess.verify_processing_version("v001")
+    # process again with a changed setting: v002, and v001 is unchanged
+    settings = {**c.get(f"/api/imports/{iid}/settings").json()["settings"], "lr_dF_pn": 3.0}
+    rp = c.post(f"/api/sessions/{session}/reprocess", json={"settings": settings}).json()
+    for a in ("preview", "process", "approve"):
+        assert _app(c, rp["import_id"], a, run).status_code == 200
+    assert c.post(f"/api/imports/{rp['import_id']}/commit", json={"items": [run]}).json()["version"] == "v002"
+    assert _tree(sess.dir / "processing" / "v001") == v1 and sess.verify_processing_version("v002")
+    v2 = pd.DataFrame(c.get(f"/api/sessions/{session}/run", params={**q, "version": "v002"}).json()["cycles"])
+    assert v2["loading_rate_pn_s"].dropna().tolist() != stored["loading_rate_pn_s"].dropna().tolist()
+    eds = c.get(f"/api/sessions/{session}/run", params={**q, "version": "v002"}).json()["edits"]
+    assert eds and all(e["check"] for e in eds)  # made on v001: shown for review, not applied to v002
+
+
+def test_real_pr8_1119_flag_shown_and_survived_hold_has_no_lifetime(tmp_path):
+    session, case = "2026-11-19", _processing_cases()["2026-11-19"]
+    c, db = _pr8_client_with_csv_calibration(tmp_path, session, case["raw"],
+                                             {b: case["cal"][b] for b in ("Bead_2", "Bead_3")})
+    iid, items = _app_scan(c, case["raw"], session)
+    survived = f"{SURVIVED[0]}/{SURVIVED[1]}"
+    b2 = sorted(i for i, it in items.items() if it["kind"] == "run" and i.startswith("Bead_2/")
+                and (it["run_type"] or it["suggested_type"]) == "puppet")[0]
+    for item in (survived, b2):
+        assert _app(c, iid, "preview", item).status_code == 200
+        assert _app(c, iid, "process", item).status_code == 200, item
+    r2 = c.get(f"/api/imports/{iid}/run", params={"item": b2}).json()
+    assert r2["calibration"]["cal_flag"] and r2["cycles"][0]["cal_flag"]
+    r3 = c.get(f"/api/imports/{iid}/run", params={"item": survived}).json()
+    assert not r3["calibration"]["cal_flag"]
+    row = [x for x in r3["cycles"] if x["cycle"] == int(SURVIVED[2])][0]
+    assert row["event"] is False and row["censored"] is True and row.get("lifetime_s") is None
+    m = c.get(f"/api/imports/{iid}/marks", params={"item": survived, "cycle": int(SURVIVED[2])}).json()
+    assert m["label"] == "no_event" and m["lifetime_s"] is None and m["windows"] is None

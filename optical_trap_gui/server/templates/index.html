@@ -14,6 +14,8 @@
     <a href="#/settings" data-view="settings">Settings</a>
     <a href="#/import" data-view="import">Import</a>
     <a href="#/calibration" data-view="calibration">Calibration</a>
+    <a href="#/processing" data-view="processing">Processing</a>
+    <a href="#/trace" data-view="trace">Trace viewer</a>
   </nav>
   <div id="dbline" class="dbline">database: …</div>
 </header>
@@ -95,6 +97,7 @@
               <button id="act-label-keys">Set keys</button>
             </div>
           </details>
+          <div class="row"><a id="item-trace-link" href="#" hidden>Open this run in the trace viewer (FE traces and cycles)</a></div>
           <div id="trace-plot" class="plot"></div>
           <div class="status" id="trace-status"></div>
           <div id="proposal"></div>
@@ -119,6 +122,102 @@
       </div>
       <h4>Version history</h4>
       <table id="cal-history" class="items"></table>
+    </div>
+  </section>
+
+  <section id="view-processing" class="view" hidden>
+    <h2>Processing</h2>
+    <div class="panel">
+      <div class="row">
+        <label>Session in the store<select id="pr-session"></select></label>
+        <button id="pr-reprocess">Process again (new staging import of this session's raw folder)</button>
+        <label>Staging import<select id="pr-import"></select></label>
+      </div>
+      <div class="status" id="pr-status"></div>
+    </div>
+    <div class="split">
+      <div class="left">
+        <h3>Processing versions</h3>
+        <p class="hint">Each commit of processed runs writes a new immutable version. Earlier versions are never changed.</p>
+        <table id="pr-versions" class="items"></table>
+        <div class="status" id="pr-versions-status"></div>
+        <h3>Runs in version <span id="pr-runs-version"></span></h3>
+        <table id="pr-runs" class="items"></table>
+      </div>
+      <div class="right" id="pr-import-pane" hidden>
+        <h3>Settings for import <span id="pr-import-id"></span></h3>
+        <p class="note">These are the library's defaults or the values saved for this import. Every value is your choice. Saving changed settings withdraws approvals of runs processed with the old settings, and those runs must be processed again.</p>
+        <div id="pr-settings" class="settings-grid"></div>
+        <div class="row"><button id="pr-save-settings">Save settings</button><button id="pr-defaults">Fill in the defaults</button></div>
+        <div class="status" id="pr-settings-status"></div>
+        <h3>Runs to process</h3>
+        <p class="hint">Only the runs you tick are viewed, processed, approved or committed. A run is processed only with its own bead's accepted calibration.</p>
+        <table id="pr-items" class="items"></table>
+        <div class="row">
+          <button id="pr-process">View and process selected</button>
+          <button id="pr-approve">Approve selected</button>
+          <button id="pr-commit">Commit approved runs (new version)</button>
+        </div>
+        <div class="status" id="pr-items-status"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-trace" class="view" hidden>
+    <h2 id="tv-title">Trace viewer</h2>
+    <div class="status" id="tv-status"></div>
+    <div id="tv-body" hidden>
+      <div class="kv" id="tv-head"></div>
+      <div id="tv-run" class="plot tall"></div>
+      <div class="status" id="tv-run-status"></div>
+      <div class="row">
+        <button id="tv-prev">&#9664; previous cycle</button>
+        <label>Cycle<select id="tv-cycle"></select></label>
+        <button id="tv-next">next cycle &#9654;</button>
+        <span id="tv-label" class="badge"></span>
+      </div>
+      <div class="tri">
+        <div id="tv-ft" class="plot"></div><div id="tv-xt" class="plot"></div><div id="tv-fx" class="plot"></div>
+      </div>
+      <div class="status" id="tv-cycle-status"></div>
+      <div class="split">
+        <div class="left">
+          <h4>Automatic call and refit</h4>
+          <table id="tv-call" class="items"></table>
+          <h4>Overrides</h4>
+          <div id="tv-override-form">
+            <div class="row">
+              <select id="ov-action">
+                <option value="override_event_time">move the event time (refit)</option>
+                <option value="exclude_cycle">exclude this cycle</option>
+                <option value="exclude_event">exclude this event</option>
+                <option value="mark_no_event">mark no event</option>
+                <option value="mark_already_open">mark already open</option>
+                <option value="exclude_run">exclude the whole run</option>
+                <option value="flag_calibration">flag this bead's calibration</option>
+              </select>
+              <label>New event time (s)<input id="ov-time" size="12" placeholder="click the force plot"></label>
+            </div>
+            <div class="row">
+              <input id="ov-reason" size="48" placeholder="reason (required for every override and undo)">
+              <button id="ov-record">Record override</button>
+            </div>
+            <p class="hint">Accepting the automatic call writes nothing. An override is a separate record with its reason and processing version; the stored automatic result is never changed.</p>
+          </div>
+          <p id="tv-staged-note" class="hint" hidden>This is a staged run. Cycle overrides are recorded on committed runs; for a staged run, approve, reject or skip the item in the Import screen.</p>
+          <div class="status" id="ov-status"></div>
+          <table id="tv-edits" class="items"></table>
+        </div>
+        <div class="right">
+          <h4>Cycles</h4>
+          <table id="tv-cycles" class="items"></table>
+        </div>
+      </div>
+      <details id="tv-raw-d"><summary>Raw track-1 position and trap power (from the raw file)</summary>
+        <div id="tv-raw" class="plot"></div><div class="status" id="tv-raw-status"></div>
+      </details>
+      <h4>Provenance</h4>
+      <div class="kv" id="tv-prov"></div>
     </div>
   </section>
 </main>
