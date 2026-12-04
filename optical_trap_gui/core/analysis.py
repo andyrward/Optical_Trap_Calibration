@@ -564,7 +564,7 @@ def load_rows(db: "Database", sel: Selection) -> tuple[list[dict], dict, list[di
             if not sel.include_qc_flagged and row["flags"]:
                 continue
             x = row.get("event_extension_nm")
-            if sel.min_pre_event_extension_nm and row.get("event") and x is not None and x < sel.min_pre_event_extension_nm:
+            if sel.min_pre_event_extension_nm is not None and row.get("event") and x is not None and x < sel.min_pre_event_extension_nm:
                 continue
             if sel.replicate_label == "session_bead_tether":
                 rep = f"{session} {row['bead']} {row['tether']}"

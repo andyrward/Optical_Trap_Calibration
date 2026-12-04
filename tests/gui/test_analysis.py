@@ -46,6 +46,7 @@ def s1_rows():
     # an event with a small extension jump, a non-event, and an event with no loading rate: never in DFS
     small = _rows(S1, "Bead_3", "tether1", "tether1_ppt_1000", 1000, [30.0], [1000], start=5)[0]
     small["det_rise_nm"] = 5.0
+    small["event_extension_nm"] = -1.0
     none = _rows(S1, "Bead_3", "tether1", "tether1_ppt_1000", 1000, [31.0], [1000], start=6)[0]
     none.update(event=False, no_event=True)
     nolr = _rows(S1, "Bead_3", "tether1", "tether1_ppt_1000", 1000, [32.0], [np.nan], start=7)[0]
@@ -136,6 +137,7 @@ def test_overlapping_rate_groups_are_refused(adb):
 def test_min_dz_and_pre_event_extension_are_selection_fields(adb):
     assert sum(g["n"] for g in A.analyse(adb, sel(adb)).dfs["groups"]) == 18
     assert sum(g["n"] for g in A.analyse(adb, sel(adb, min_dz_nm=None)).dfs["groups"]) == 19  # the 5 nm jump comes back
+    assert sum(g["n"] for g in A.analyse(adb, sel(adb, min_dz_nm=None, min_pre_event_extension_nm=0.0)).dfs["groups"]) == 18
     assert A.analyse(adb, sel(adb, min_pre_event_extension_nm=4000.0)).dfs["groups"] == []
 
 
