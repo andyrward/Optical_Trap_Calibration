@@ -488,3 +488,42 @@ When the event time is moved, the library refits the cycle before the edit is wr
 ### Tests
 
 `tests/gui/test_trace_processing.py` covers the FE trace windows and decimation, staged runs viewed and processed before approval, the calibration rule, settings and approvals, processing again (a new version, the old one unchanged), overrides, the refit (at the automatic time it reproduces the stored values exactly; a moved time gives the expected window; an out-of-window time is refused; tables stay byte-identical; undo removes the effect), analysis with a refit, and the routes, on synthetic folders in CI. `tests/gui/test_real_folder.py -k pr8` processes 12/02 Bead_2 `tether1_ppt_1000` through the routes, compares it with the stored results, refits every event at its automatic time (reproducing the stored rupture force, loading rate, r² and window exactly), and processes it again with a changed setting while v001 stays unchanged; on 11/19 it checks the Bead_2 calibration flag and the survived Bead_3 hold.
+
+## Analysis workspace and figures (PR 9)
+
+PR 9 adds the **Analysis** screen (`#/analysis`). Every number on it comes from the PR 6 analysis library through `/api/analysis/*`; the browser only draws what the library returns, and running an analysis writes nothing.
+
+### Building a selection
+
+Nothing is chosen for you. Tick the sessions and choose each one's processing version (the active one is marked), tick the experiment types, and press **List runs** to see every run of those versions with its type, commanded rate, counts of cycles, events, lifetimes, calibration- and QC-flagged rows and edits. Untick runs to leave them out. **Offer defaults** fills the form with the library's offered defaults for the ticked sessions and versions (the stored 9NT choices: one group per commanded rate, extension jump at least 20 nm, bin width 1 pN, at least 3 events per fitted group, weighted fit, kBT 4.11, flagged rows included, replicates are session + bead + tether). You can change any of them. The two flag choices and the pooling start at "choose…" and must be set before a run, unless you offered the defaults. Rate groups can be edited in the table or split by session, bead or tether; overlapping groups are refused by the library. Named replicate pools are optional JSON, for example `{"Bead_2 both days": [["2026-11-19","Bead_2","tether1"],["2026-12-02","Bead_2","tether1"]]}`. Blank optional fields are not sent, so the library's own field value applies and is shown in the result record; type `none` in a number field for no value (for example no minimum extension jump, or full input precision).
+
+### Running and reading the result
+
+**Run** analyses exactly the selection in the form and shows the record (rows selected, the processing version and `rupture_table` checksum of each session, pooling, flag choices), the edits applied with the effect of each (refits with their provenance), a summary paragraph that cites each figure by number, and four figures with their captions below them:
+
+- **Figure 1.** Rupture force against measured loading rate for every event used, coloured by session, bead, tether or group, with each group's median. Calibration-flagged points are drawn as crosses and QC-flagged points as open circles.
+- **Figure 2.** The rupture-force histogram of each rate group with its kernel density estimate and F\*.
+- **Figure 3.** Pooled F\* of each rate group against its loading rate on a logarithmic axis, with the Bell–Evans fit and its ±1 standard-error band (delta method on f_beta and ln k_off, as the 9NT viewer). The per-replicate overlay is off by default.
+- **Figure 4.** Lifetime against force on a logarithmic axis: the Bell prediction with its ±1 standard-error band, the lifetime transform of each group (markers only; bins with a single event are hidden unless shown) and the single lifetimes of constant-force holds that broke, at their hold mean force. Holds that survived have no lifetime and never appear. A ruptured hold with no hold mean force (it broke before any settled hold sample) is left off the figure, listed in the constant-force table, and counted in the caption.
+
+The figures were numbers 1, 8, 9 and 10 in the old 9NT viewer. Each figure has axis min, max and label boxes with **Apply** and **Reset** (log axes take values in data units, and have decade ticks labelled 10ⁿ with minor ticks), and marker and font size, colour and overlay controls. These figure options change only the drawing; they persist while you change the selection and are saved with presets and results.
+
+### Saving, reopening and re-running
+
+**Save result** runs the selection again and writes a new immutable folder under `analysis/results/` with the selection, the processing versions and table checksums, the edits, the fit, the figure options and one Parquet file per table, including `dfs_events` (one row per event used, with its session, processing version, bead, tether, run, cycle, group, values, flags and refit edit id). **Open** draws a saved result from its stored tables, refusing a table whose checksum changed. **Re-run** runs its selection again on the same processing versions and reports whether every table matches; it refuses if a source table changed. **Save preset** stores the selection and figure options by name, and **Load** fills the form from a preset without running it. `#/analysis?preset=NAME&run=1` and `#/analysis?result=NAME` open those directly.
+
+### From a point to its trace
+
+Clicking a point in Figure 1 or a constant-force lifetime in Figure 4, or **open cycle** in the events or constant-force table, opens the trace viewer at that session, processing version, bead, run and cycle (the version the result read, not necessarily the active one). From there **show raw trace** opens the raw file.
+
+### Trying it on 11/19 and 12/02
+
+In a scratch database with both sessions processed (each bead with its own calibration), open **Analysis**, tick `2026-11-19` and `2026-12-02` at `v001`, press **Offer defaults** and then **Run**. The four rate groups have 28, 47, 21 and 17 events, as in the stored `dfs_fit_9NT_combined.json`. The constant-force table lists the 19 ruptured 11/19 holds; Figure 4 plots 16 of them and its caption says 3 were left off. With only 11/19 and pooling set to bead + tether the groups are 20, 31, 21 and 17, and 19, 18, 21 and 8 with calibration-flagged rows excluded.
+
+### Screenshot check
+
+`tools/check_figures.mjs` loads an analysis page in a running headless Chrome at two window sizes and two pixel ratios, checks that each figure has data traces, a non-zero point count and a numbered caption, and that no error line is shown, and saves full-page screenshots and `report.json`. It is not run in CI. Usage is in the script's header, for example `node tools/check_figures.mjs "http://127.0.0.1:8765/#/analysis?preset=NAME&run=1" /tmp/figcheck --cdp-port 9222`.
+
+### Tests
+
+`tests/gui/test_analysis_workspace.py` drives the routes with TestClient on synthetic rupture tables and synthetic processed runs in CI: explicit selections, offered defaults that write nothing, route output equal to the library, event keys, rate-group splits, pooling, flag exclusion, Figure 4's left-off holds, refit values and edit ids, links to stored runs, figure series and captions, the standard-error bands, presets and saved results. `tests/gui/test_real_folder.py -k pr9` runs the routes on a copy of the processed 11/19 and 12/02 database when `OTC_LEGACY_9NT_ROOT` is set, and does not touch Dropbox.

@@ -16,6 +16,7 @@
     <a href="#/calibration" data-view="calibration">Calibration</a>
     <a href="#/processing" data-view="processing">Processing</a>
     <a href="#/trace" data-view="trace">Trace viewer</a>
+    <a href="#/analysis" data-view="analysis">Analysis</a>
   </nav>
   <div id="dbline" class="dbline">database: …</div>
 </header>
@@ -218,6 +219,77 @@
       </details>
       <h4>Provenance</h4>
       <div class="kv" id="tv-prov"></div>
+    </div>
+  </section>
+
+  <section id="view-analysis" class="view" hidden>
+    <h2>Analysis workspace</h2>
+    <p class="note">You choose the data and every analysis option. Nothing is pre-ticked; <b>Offer defaults</b> fills the form with the library's offered defaults (the stored 9NT choices) for the sessions and versions you ticked, and you can change any of them. Each bead's rows come from its own calibration; flags are shown, never replaced.</p>
+    <div class="split">
+      <div class="left">
+        <div class="panel">
+          <h3>Sessions and processing versions</h3>
+          <table id="an-sessions" class="items"></table>
+          <div class="row">
+            <label class="inline"><input type="checkbox" id="an-type-dynamic"> dynamic</label>
+            <label class="inline"><input type="checkbox" id="an-type-constant"> constant force</label>
+            <button id="an-inventory">List runs</button>
+          </div>
+          <div id="an-inventory-box" hidden>
+            <p class="hint">Untick runs to leave them out. With every run ticked, the selection does not restrict runs.</p>
+            <div class="tablewrap"><table id="an-runs" class="items"></table></div>
+          </div>
+        </div>
+        <div class="panel">
+          <h3>Rate groups</h3>
+          <div class="tablewrap"><table id="an-groups" class="items"></table></div>
+          <div class="row">
+            <button id="an-group-add">Add group</button>
+            <label>Split rate<input id="an-split-rate" size="6"></label>
+            <label>by<select id="an-split-by"><option>bead</option><option>session</option><option>tether</option></select></label>
+            <label>values (comma separated)<input id="an-split-values" size="22"></label>
+            <button id="an-split">Split</button>
+          </div>
+        </div>
+      </div>
+      <div class="right">
+        <div class="panel">
+          <h3>Filters, pooling and method</h3>
+          <div class="settings-grid" id="an-options"></div>
+          <label>Named replicate pools (JSON, optional)<textarea id="an-pools" rows="2" cols="60" placeholder='{"Bead_2 both days": [["2026-11-19","Bead_2","tether1"],["2026-12-02","Bead_2","tether1"]]}'></textarea></label>
+          <div class="row">
+            <button id="an-defaults">Offer defaults</button>
+            <button id="an-run"><b>Run</b> (writes nothing)</button>
+            <input id="an-name" size="18" placeholder="name">
+            <button id="an-save">Save result</button>
+            <button id="an-save-preset">Save preset</button>
+          </div>
+          <div class="row">
+            <label>Preset<select id="an-preset"></select></label><button id="an-load-preset">Load</button>
+            <label>Saved result<select id="an-result"></select></label><button id="an-open">Open</button><button id="an-rerun">Re-run</button>
+          </div>
+          <div class="status" id="an-status"></div>
+        </div>
+      </div>
+    </div>
+    <div id="an-out" hidden>
+      <h3 id="an-out-title">Result</h3>
+      <div class="kv" id="an-head"></div>
+      <details><summary>Edits applied (effect of each)</summary><div class="tablewrap"><table id="an-edits" class="items"></table></div></details>
+      <div class="row">
+        <label>Colour by<select id="an-colour"><option value="group">rate group</option><option>session</option><option>bead</option><option>tether</option></select></label>
+        <label>Marker size<input id="an-msize" size="3" value="7"></label>
+        <label>Font size<input id="an-fsize" size="3" value="12"></label>
+        <label class="inline"><input type="checkbox" id="an-overlay"> Figure 3: per-replicate F* overlay</label>
+        <label class="inline"><input type="checkbox" id="an-single"> Figure 4: show n<sub>i</sub> = 1 bins</label>
+      </div>
+      <p id="an-summary" class="summary"></p>
+      <div id="an-notes"></div>
+      <div id="an-figs"></div>
+      <h4>Rate groups</h4><div class="tablewrap"><table id="an-t-groups" class="items"></table></div>
+      <h4>Per replicate</h4><div class="tablewrap"><table id="an-t-reps" class="items"></table></div>
+      <h4>Events used (each links to its cycle in the trace viewer)</h4><div class="tablewrap"><table id="an-t-events" class="items"></table></div>
+      <h4>Constant-force lifetimes (holds that broke)</h4><div class="tablewrap"><table id="an-t-const" class="items"></table></div>
     </div>
   </section>
 </main>

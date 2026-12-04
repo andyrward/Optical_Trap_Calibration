@@ -266,7 +266,8 @@ def test_saved_results_are_immutable_and_can_be_rerun(adb):
     assert rec["sources"][S1]["tables"]["rupture_table"] == [t for t in adb.session(S1).processing_info("v001")["tables"]
                                                              if t["name"] == "rupture_table"][0]["sha256"]
     assert rec["code_version"]["package"] and rec["fit"]["f_beta_pn"] == r.dfs["fit"]["f_beta_pn"]
-    assert set(tabs) == {"dfs_groups", "dfs_replicates", "lifetime_transform", "histograms", "kde_curves", "constant_lifetimes"}
+    assert set(tabs) == {"dfs_groups", "dfs_replicates", "lifetime_transform", "histograms", "kde_curves", "constant_lifetimes",
+                         "dfs_events"}
     assert len(tabs["kde_curves"]) == 200
     again = A.rerun(adb, p1)
     for name, df in again.tables().items():

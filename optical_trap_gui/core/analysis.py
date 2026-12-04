@@ -300,9 +300,16 @@ def group_events(rows, groups: Sequence[RateGroup], min_dz=20.0):
         if not hit:
             continue
         if len(hit) > 1:
-            raise AnalysisError(f"Row {r.get('session')} {r['bead']} {r['run']} cycle {r.get('cycle')} matches rate groups "
+            raise AnalysisError(f"Row {r.get('session')} {r.get('bead')} {r.get('run')} cycle {r.get('cycle')} matches rate groups "
                                 f"{[g.label for g in hit]}; a row may belong to one group only.")
-        out.setdefault(hit[0].label, []).append(dict(F=float(f), lr=float(lr), rep=r["_rep"]))
+        # F, lr and rep are what the estimators read; the keys and flags are carried so every event can be traced back
+        # to its cycle (dfs_events table, links to the trace viewer). They never enter a statistic.
+        out.setdefault(hit[0].label, []).append(dict(
+            F=float(f), lr=float(lr), rep=r["_rep"], session=r.get("session"), processing_version=r.get("_version"),
+            bead=r.get("bead"), tether=r.get("tether"), run=r.get("run"),
+            cycle=None if r.get("cycle") is None else int(r["cycle"]), rate=None if r.get("rate") is None else int(r["rate"]),
+            det_rise_nm=None if dz is None else float(dz), cal_flag=r.get("calflag") or "", qc_flags=";".join(r.get("flags") or []),
+            refit_edit_id=r.get("_refit_edit_id")))
     order = [g.label for g in groups]
     return {k: out[k] for k in order if k in out}
 
@@ -374,6 +381,23 @@ def bell_tau(F, fit):
     return math.exp(-F / fit["f_beta_pn"]) / fit["koff_per_s"]
 
 
+def bell_F_se(r, fit):
+    """Standard error of the Bell-Evans F*(r) by the delta method on (f_beta, ln koff) (the 9NT viewer's ``bandF``)."""
+    fb = fit["f_beta_pn"]
+    d1 = math.log(r) - fit["ln_koff"] - math.log(fb) - 1.0
+    d2 = -fb
+    v = d1 * d1 * fit["f_beta_se_pn"] ** 2 + 2 * d1 * d2 * fit["cov_fbeta_lnkoff"] + d2 * d2 * fit["ln_koff_se"] ** 2
+    return math.sqrt(max(0.0, v))
+
+
+def bell_ln_tau_se(F, fit):
+    """Standard error of ln tau(F) for the Bell prediction, by the delta method (the 9NT viewer's ``bandLnTau``)."""
+    d1 = F / fit["f_beta_pn"] ** 2
+    d2 = -1.0
+    v = d1 * d1 * fit["f_beta_se_pn"] ** 2 + 2 * d1 * d2 * fit["cov_fbeta_lnkoff"] + d2 * d2 * fit["ln_koff_se"] ** 2
+    return math.sqrt(max(0.0, v))
+
+
 def _bins(F, dF):
     k = np.floor(np.asarray(F, float) / dF + 1e-9).astype(int)
     cnt: dict[int, int] = {}
@@ -429,7 +453,8 @@ def run_dfs(rows, groups: Sequence[RateGroup], *, dF=1.0, min_dz=20.0, min_n=3, 
         if s["replicate_median_F_spread_pn"] is not None and s["replicate_median_F_spread_pn"] > 2 * s["bandwidth"]:
             notes.append("replicate medians differ by more than 2 bandwidths")
         s["note"] = "; ".join(notes)
-    return dict(groups=st, replicates=rep, fit=fit, transform=lt, histograms=histograms(st, dF))
+    events = [dict(group=label, **{k: v for k, v in e.items()}) for label, a in ev.items() for e in a]
+    return dict(groups=st, replicates=rep, fit=fit, transform=lt, histograms=histograms(st, dF), events=events)
 
 
 # ============================================================================ rows from the store
@@ -548,6 +573,8 @@ def load_rows(db: "Database", sel: Selection) -> tuple[list[dict], dict, list[di
             row["rate"] = int(r["commanded_rate_param"])
             row["flags"] = [f for f in str(r.get("qc_flags") or "").split(";") if f and f != "nan"]
             row["_raw"] = r
+            row["_version"] = version
+            row["_refit_edit_id"] = None
             dropped = False
             for e in live:
                 if not _edit_matches(e, row):
@@ -556,6 +583,7 @@ def load_rows(db: "Database", sel: Selection) -> tuple[list[dict], dict, list[di
                 refit = refits.get(int(e["edit_id"])) if act == "override_event_time" else None
                 if refit is not None:
                     _apply_refit(row, refit, sel.input_sig_digits)
+                    row["_refit_edit_id"] = int(e["edit_id"])
                 elif act in _EDIT_DROP:
                     dropped = True
                 elif act == "mark_no_event":
@@ -601,7 +629,7 @@ def load_rows(db: "Database", sel: Selection) -> tuple[list[dict], dict, list[di
 
 
 CONSTANT_OUTPUT_COLUMNS = ["session", "bead", "tether", "replicate", "run", "cycle", "hold_mean_force_pn", "lifetime_s",
-                           "rupture_force_pn", "cal_flag", "qc_flags"]
+                           "rupture_force_pn", "cal_flag", "qc_flags", "processing_version"]
 
 
 def constant_lifetimes(rows: Sequence[Mapping[str, Any]]) -> pd.DataFrame:
@@ -620,7 +648,8 @@ def constant_lifetimes(rows: Sequence[Mapping[str, Any]]) -> pd.DataFrame:
         num = lambda k: None if raw.get(k) is None or pd.isna(raw.get(k)) else float(raw[k])  # noqa: E731
         out.append(dict(session=r["session"], bead=r["bead"], tether=r["tether"], replicate=r["_rep"], run=r["run"],
                         cycle=int(r["cycle"]), hold_mean_force_pn=num("hold_mean_force_pn"), lifetime_s=float(lt),
-                        rupture_force_pn=num("rupture_force_pn"), cal_flag=r.get("calflag") or "", qc_flags=";".join(r["flags"])))
+                        rupture_force_pn=num("rupture_force_pn"), cal_flag=r.get("calflag") or "", qc_flags=";".join(r["flags"]),
+                        processing_version=r.get("_version")))
     return pd.DataFrame(out, columns=CONSTANT_OUTPUT_COLUMNS).astype({"hold_mean_force_pn": float, "lifetime_s": float,
                                                                       "rupture_force_pn": float})
 
@@ -675,6 +704,18 @@ class AnalysisResult:
     def histogram_table(self) -> pd.DataFrame:
         return pd.DataFrame(self.dfs["histograms"], columns=["rate", "bin_width_pn", "bin_centre_pn", "n_i", "n_tail", "density_per_pn"])
 
+    def events_table(self) -> pd.DataFrame:
+        """One row per dynamic event used in the DFS, with its keys (session, processing version, bead, tether, run,
+        cycle), rate group, rupture force, loading rate, extension jump, replicate, flags and any refit edit applied."""
+        cols = ["session", "processing_version", "bead", "tether", "run", "cycle", "group", "rate", "rupture_force_pn",
+                "loading_rate_pn_s", "det_rise_nm", "replicate", "cal_flag", "qc_flags", "refit_edit_id"]
+        recs = [dict(session=e["session"], processing_version=e["processing_version"], bead=e["bead"], tether=e["tether"],
+                     run=e["run"], cycle=e["cycle"], group=str(e["group"]), rate=e["rate"], rupture_force_pn=e["F"],
+                     loading_rate_pn_s=e["lr"], det_rise_nm=e["det_rise_nm"], replicate=e["rep"], cal_flag=e["cal_flag"],
+                     qc_flags=e["qc_flags"], refit_edit_id=e["refit_edit_id"]) for e in self.dfs.get("events", [])]
+        return pd.DataFrame(recs, columns=cols).astype({"rupture_force_pn": float, "loading_rate_pn_s": float,
+                                                         "det_rise_nm": float, "refit_edit_id": "Int64"})
+
     def kde_table(self) -> pd.DataFrame:
         out = []
         for g in self.dfs["groups"]:
@@ -685,7 +726,7 @@ class AnalysisResult:
     def tables(self) -> dict[str, pd.DataFrame]:
         t = {"dfs_groups": self.groups_table(), "dfs_replicates": self.replicates_table(),
              "lifetime_transform": self.transform_table(), "histograms": self.histogram_table(),
-             "kde_curves": self.kde_table(), "constant_lifetimes": self.constant}
+             "kde_curves": self.kde_table(), "constant_lifetimes": self.constant, "dfs_events": self.events_table()}
         if self.constant_bins is not None:
             t["constant_lifetime_bins"] = self.constant_bins
         for df in t.values():  # mixed int/str labels are stored as text
@@ -737,7 +778,7 @@ def analyse(db: "Database", selection: Selection) -> AnalysisResult:
                   min_dz=sel.min_dz_nm, min_n=sel.min_n_fit, weighted=sel.weighted_fit, kbt=sel.kbt_pn_nm,
                   min_n_kde=sel.replicate_min_n_kde)
     lt = constant_lifetimes(rows if "constant" in sel.experiment_types else [])
-    bins = constant_lifetime_bins(lt, sel.hold_force_bin_pn) if sel.hold_force_bin_pn else None
+    bins = constant_lifetime_bins(lt, sel.hold_force_bin_pn) if sel.hold_force_bin_pn is not None else None
     return AnalysisResult(selection=sel, sources=sources, edits=edits, dfs=dfs, constant=lt, constant_bins=bins,
                           n_rows=len(rows), created=_dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
                           code_version=_code_version())
@@ -761,7 +802,8 @@ def _sha(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
-def save_result(db: "Database", result: AnalysisResult, name: str | None = None) -> Path:
+def save_result(db: "Database", result: AnalysisResult, name: str | None = None,
+                figure_options: Mapping[str, Any] | None = None) -> Path:
     """Write an immutable result folder ``<db>/analysis/results/<UTC time>_<name>/`` with ``analysis.json`` (selection,
     processing versions, table checksums, edits, fit, code version) and one Parquet file per table."""
     from .store import write_parquet
@@ -782,6 +824,8 @@ def save_result(db: "Database", result: AnalysisResult, name: str | None = None)
         tabs[t] = _sha(tmp / f"{t}.parquet")
     rec = result.record()
     rec["table_sha256"] = tabs
+    if figure_options is not None:  # display settings only; they never change a number
+        rec["figure_options"] = dict(figure_options)
     (tmp / "analysis.json").write_text(json.dumps(_jsonable(rec), indent=1, allow_nan=False, default=str))
     tmp.rename(d)
     return d
@@ -800,6 +844,10 @@ def load_result(path: str | Path) -> tuple[dict, dict[str, pd.DataFrame]]:
 def rerun(db: "Database", path: str | Path) -> AnalysisResult:
     """Run a stored result's selection again on the same processing versions; refuses if a source table changed."""
     rec, _ = load_result(path)
+    for s, src in rec["sources"].items():  # a table rewritten in place keeps its recorded checksum; check the files too
+        if not db.session(s).verify_processing_version(src["processing_version"]):
+            raise AnalysisError(f"The tables of {s} {src['processing_version']} changed since this result was made "
+                                "(they no longer match their recorded checksums).")
     sel = Selection.from_dict(rec["selection"])
     res = analyse(db, sel)
     for s, src in rec["sources"].items():
@@ -808,16 +856,76 @@ def rerun(db: "Database", path: str | Path) -> AnalysisResult:
     return res
 
 
-def save_preset(db: "Database", selection: Selection, name: str) -> Path:
+def save_preset(db: "Database", selection: Selection, name: str, figure_options: Mapping[str, Any] | None = None) -> Path:
+    """Store a selection as a named preset. Figure options (axis limits and labels, colours, sizes) go under a separate
+    ``figure_options`` key, which :meth:`Selection.from_dict` ignores."""
     base = Path(db.root) / "analysis" / "presets"
     base.mkdir(parents=True, exist_ok=True)
     p = base / f"{_slug(name)}.json"
-    p.write_text(json.dumps(selection.to_dict(), indent=1))
+    d = selection.to_dict()
+    if figure_options is not None:
+        d["figure_options"] = dict(figure_options)
+    p.write_text(json.dumps(d, indent=1))
     return p
 
 
 def load_preset(db: "Database", name: str) -> Selection:
     return Selection.from_dict(json.loads((Path(db.root) / "analysis" / "presets" / f"{_slug(name)}.json").read_text()))
+
+
+def load_preset_figure_options(db: "Database", name: str) -> dict:
+    """The figure options stored with a preset ({} when none were saved)."""
+    d = json.loads((Path(db.root) / "analysis" / "presets" / f"{_slug(name)}.json").read_text())
+    return dict(d.get("figure_options") or {})
+
+
+def list_presets(db: "Database") -> list[str]:
+    base = Path(db.root) / "analysis" / "presets"
+    return sorted(p.stem for p in base.glob("*.json")) if base.is_dir() else []
+
+
+def list_results(db: "Database") -> list[str]:
+    """Names of the saved result folders, oldest first (folders being written are skipped)."""
+    base = Path(db.root) / "analysis" / "results"
+    return sorted(p.name for p in base.iterdir() if p.is_dir() and not p.name.startswith(".") and (p / "analysis.json").is_file()) \
+        if base.is_dir() else []
+
+
+def selection_inventory(db: "Database", sessions: Mapping[str, str]) -> list[dict]:
+    """What the selection panel lists, read only: per (session, bead, tether, run) of each session's chosen processing
+    version, its experiment type and commanded rate, counts of cycles, events, dynamic events with a positive loading
+    rate and ruptured constant-force lifetimes, rows with a calibration flag or QC flags, and the effective edits on the
+    run (with the refits among them)."""
+    out: list[dict] = []
+    for session, version in sessions.items():
+        sess = db.session(session)
+        if version not in sess.processing_versions():
+            raise AnalysisError(f"Session {session!r} has no processing version {version!r}.")
+        tab = sess.read_table("rupture_table", version)
+        if tab.empty:
+            continue
+        for c in ("event", "censored"):
+            if c in tab.columns:
+                tab[c] = tab[c].map(_to_bool)
+        eds = sess.edits(effective_only=True)
+        eds = eds[eds["action"] != "undo"]
+        refits = sess.effective_refits(version)
+        for (bead, tether, run), g in tab.groupby(["bead", "tether", "run"], sort=True):
+            ev = g["event"] == True  # noqa: E712
+            lr = pd.to_numeric(g["loading_rate_pn_s"], errors="coerce")
+            lt = pd.to_numeric(g["lifetime_s"], errors="coerce")
+            types = sorted(str(t) for t in g["experiment_type"].dropna().unique())
+            rates = sorted(int(r) for r in pd.to_numeric(g["commanded_rate_param"], errors="coerce").dropna().unique())
+            e = eds[(eds["bead"] == bead) & (eds["run"].isna() | (eds["run"] == run))]
+            out.append(dict(session=session, processing_version=version, bead=bead, tether=tether, run=run,
+                            experiment_type=types[0] if len(types) == 1 else ",".join(types), rates=rates,
+                            n_cycles=int(len(g)), n_events=int(ev.sum()),
+                            n_dynamic_events=int((ev & (g["experiment_type"] == "dynamic") & (lr > 0)).sum()),
+                            n_lifetimes=int((ev & (g["experiment_type"] == "constant") & lt.notna()).sum()),
+                            n_cal_flagged=int(g["cal_flag"].fillna("").astype(str).str.len().gt(0).sum()),
+                            n_qc_flagged=int(g["qc_flags"].fillna("").astype(str).replace("nan", "").str.len().gt(0).sum()),
+                            n_edits=int(len(e)), n_refits=int(sum(1 for i in e["edit_id"] if int(i) in refits))))
+    return out
 
 
 # ============================================================================ the 9NT DFS files

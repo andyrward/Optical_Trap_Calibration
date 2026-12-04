@@ -348,6 +348,8 @@ def create_app(db_root: str | Path | None = None, *, config_path: str | Path | N
 
     from .runs import register as register_runs  # trace viewer, processing screen, versions, overrides (PR 8)
     register_runs(app, state)
+    from .analysis import register as register_analysis  # analysis workspace (PR 9)
+    register_analysis(app, state)
     return app
 
 

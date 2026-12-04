@@ -642,3 +642,122 @@ def test_real_pr8_1119_flag_shown_and_survived_hold_has_no_lifetime(tmp_path):
     assert row["event"] is False and row["censored"] is True and row.get("lifetime_s") is None
     m = c.get(f"/api/imports/{iid}/marks", params={"item": survived, "cycle": int(SURVIVED[2])}).json()
     assert m["label"] == "no_event" and m["lifetime_s"] is None and m["windows"] is None
+
+
+# ---------------------------------------------------------------- analysis workspace routes (PR 9); select with -k pr9
+@pytest.fixture
+def pr9_client(processed, tmp_path):
+    """The app on a copy of the module's processed database, so edits and saved results never reach other tests."""
+    import shutil
+
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+
+    from optical_trap_gui.server import create_app
+
+    db, out = processed
+    if not all(s in out for s in ("2026-11-19", "2026-12-02")):
+        pytest.skip("needs both sessions")
+    root = tmp_path / "otc_db"
+    shutil.copytree(db.root, root)
+    ovr = tmp_path / "local_overrides.json"
+    return TestClient(create_app(db_root=root, local_overrides_path=ovr)), Database.open(root, local_overrides_path=ovr)
+
+
+def _pr9_jsonable(x):
+    return json.loads(json.dumps(ana._jsonable(x)))
+
+
+PR9_BOTH = {"2026-11-19": "v001", "2026-12-02": "v001"}
+
+
+def test_real_pr9_combined_9nt_through_the_routes(pr9_client, dfs_results):
+    c, _ = pr9_client
+    sel = c.post("/api/analysis/default-selection", json={"sessions": PR9_BOTH}).json()
+    assert sel["replicate_label"] == "session_bead_tether"
+    out = c.post("/api/analysis/run", json={"selection": sel}).json()
+    d = _tag(dfs_results, "9NT_combined")["results"][0]  # the library result the stored-file tests check exactly
+    assert [g["n"] for g in out["tables"]["dfs_groups"]] == [28, 47, 21, 17]
+    assert out["record"]["fit"] == _pr9_jsonable(d.dfs["fit"])
+    assert [g["fstar"] for g in out["tables"]["dfs_groups"]] == [g["fstar"] for g in d.dfs["groups"]]
+    assert out["tables"]["dfs_replicates"] == _pr9_jsonable(d.tables()["dfs_replicates"].to_dict("records"))
+    assert len(out["tables"]["dfs_events"]) == 28 + 47 + 21 + 17
+    for i in (1, 2, 3, 4):
+        assert out["captions"][f"fig{i}"].startswith(f"Figure {i}.") and f"Figure {i}" in out["captions"]["summary"]
+
+
+def test_real_pr9_1119_bead_tether_groups_and_cal_exclusion(pr9_client):
+    c, _ = pr9_client
+    sel = c.post("/api/analysis/default-selection", json={"sessions": {"2026-11-19": "v001"}}).json()
+    sel["replicate_label"] = "bead_tether"
+    a = c.post("/api/analysis/run", json={"selection": sel}).json()
+    b = c.post("/api/analysis/run", json={"selection": dict(sel, include_cal_flagged=False)}).json()
+    assert [g["n"] for g in a["tables"]["dfs_groups"]] == [20, 31, 21, 17]
+    assert [g["n"] for g in b["tables"]["dfs_groups"]] == [19, 18, 21, 8]
+    assert "calibration-flagged rows excluded" in b["captions"]["fig1"]
+
+
+def test_real_pr9_constant_force_figure_leaves_off_holds_without_a_hold_force(pr9_client):
+    c, _ = pr9_client
+    sel = c.post("/api/analysis/default-selection", json={"sessions": PR9_BOTH}).json()
+    out = c.post("/api/analysis/run", json={"selection": sel}).json()
+    cl, f4 = out["tables"]["constant_lifetimes"], out["series"]["fig4"]
+    assert len(cl) == 19 and {x["session"] for x in cl} == {"2026-11-19"}
+    assert len(f4["lifetimes"]) == 16 and len(f4["left_off"]) == 3 and f4["n_left_off"] == 3
+    assert all(x["hold_mean_force_pn"] is not None for x in f4["lifetimes"])
+    assert "3 of the 19 ruptured holds are left off this figure" in out["captions"]["fig4"]
+    for rows in (cl, f4["lifetimes"], f4["left_off"]):
+        assert (SURVIVED[0], SURVIVED[1], int(SURVIVED[2])) not in {(x["bead"], x["run"], x["cycle"]) for x in rows}
+
+
+def test_real_pr9_links_resolve_to_the_cycle(pr9_client):
+    c, _ = pr9_client
+    sel = c.post("/api/analysis/default-selection", json={"sessions": PR9_BOTH}).json()
+    out = c.post("/api/analysis/run", json={"selection": sel}).json()
+    for e in (out["tables"]["dfs_events"][0], out["tables"]["dfs_events"][-1], out["tables"]["constant_lifetimes"][0]):
+        r = c.get(f"/api/sessions/{e['session']}/run", params={"bead": e["bead"], "run": e["run"], "version": e["processing_version"]}).json()
+        assert r["version"] == "v001" and e["cycle"] in [x["cycle"] for x in r["cycles"]]
+
+
+def test_real_pr9_refit_at_the_automatic_time_changes_nothing_and_a_moved_time_one_row(pr9_client):
+    from optical_trap_gui.core import refit as rf
+
+    c, db = pr9_client
+    session = "2026-12-02"
+    sel = c.post("/api/analysis/default-selection", json={"sessions": PR9_BOTH}).json()
+    base = c.post("/api/analysis/run", json={"selection": sel}).json()
+    s = db.session(session)
+    cyc = s.read_table("cycles", "v001")
+    row = cyc[(cyc.bead == "Bead_2") & (cyc.run == "tether1_ppt_1000") & (cyc.event == True)].sort_values("cycle").iloc[0].to_dict()  # noqa: E712
+    ed = {"reason": "pr9 smoke", "bead": "Bead_2", "tether": row["tether"], "run": "tether1_ppt_1000", "processing_version": "v001",
+          "action": "override_event_time", "cycle": int(row["cycle"]), "event_id": int(row["cycle"])}
+    r = c.post(f"/api/sessions/{session}/edits", json={**ed, "new_value": {"event_time_s": row["event_time_s"]}})
+    assert r.status_code == 200, r.text
+    eid = r.json()["edit"]["edit_id"]
+    same = c.post("/api/analysis/run", json={"selection": sel}).json()
+    assert same["tables"]["dfs_groups"] == base["tables"]["dfs_groups"] and same["record"]["fit"] == base["record"]["fit"]
+    assert [e for e in same["record"]["edits"] if e["edit_id"] == eid][0]["effect"].startswith("refit applied")
+    k = lambda e: (e["session"], e["bead"], e["run"], e["cycle"])  # noqa: E731
+    assert [e["refit_edit_id"] for e in same["tables"]["dfs_events"] if k(e) == (session, "Bead_2", "tether1_ppt_1000", int(row["cycle"]))] == [eid]
+    # undo it, then move the time: only that event's row changes
+    assert c.post(f"/api/sessions/{session}/edits/{eid}/undo", json={"reason": "pr9 smoke"}).status_code == 200
+    w = rf.cycle_window(s.read_table("fe/Bead_2_tether1_ppt_1000", "v001"), row)
+    import numpy as np
+    new_t = float(w.tv[int(np.searchsorted(w.tv, row["event_time_s"])) - 40])
+    assert c.post(f"/api/sessions/{session}/edits", json={**ed, "new_value": {"event_time_s": new_t}}).status_code == 200
+    moved = c.post("/api/analysis/run", json={"selection": sel}).json()
+    a = {k(e): e for e in base["tables"]["dfs_events"]}
+    b = {k(e): e for e in moved["tables"]["dfs_events"]}
+    changed = [x for x in a if x in b and (a[x]["rupture_force_pn"], a[x]["loading_rate_pn_s"]) != (b[x]["rupture_force_pn"], b[x]["loading_rate_pn_s"])]
+    assert changed == [(session, "Bead_2", "tether1_ppt_1000", int(row["cycle"]))]
+
+
+def test_real_pr9_save_reopen_and_rerun(pr9_client):
+    c, _ = pr9_client
+    sel = c.post("/api/analysis/default-selection", json={"sessions": PR9_BOTH, "name": "combined"}).json()
+    n = c.post("/api/analysis/results", json={"selection": sel, "figure_options": {"colour_by": "session"}}).json()["name"]
+    live = c.post("/api/analysis/run", json={"selection": sel}).json()
+    o = c.get(f"/api/analysis/results/{n}").json()
+    assert o["series"] == live["series"] and o["record"]["figure_options"] == {"colour_by": "session"}
+    assert c.post(f"/api/analysis/results/{n}/rerun").json()["tables_match"] is True
