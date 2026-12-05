@@ -527,3 +527,39 @@ In a scratch database with both sessions processed (each bead with its own calib
 ### Tests
 
 `tests/gui/test_analysis_workspace.py` drives the routes with TestClient on synthetic rupture tables and synthetic processed runs in CI: explicit selections, offered defaults that write nothing, route output equal to the library, event keys, rate-group splits, pooling, flag exclusion, Figure 4's left-off holds, refit values and edit ids, links to stored runs, figure series and captions, the standard-error bands, presets and saved results. `tests/gui/test_real_folder.py -k pr9` runs the routes on a copy of the processed 11/19 and 12/02 database when `OTC_LEGACY_9NT_ROOT` is set, and does not touch Dropbox.
+
+## Exports and the offline viewer (PR 10)
+
+PR 10 exports a **saved** result as a snapshot that can be read, shared or archived without the app. An export is written only to a folder you choose; there is no default folder, nothing is written under the database (there is no `analysis/exports/` folder), and a run that was not saved cannot be exported. The export draws everything from the saved record and tables, so it runs no analysis, recomputes nothing, and leaves the saved result unchanged. Exporting the same result twice gives byte-identical files.
+
+### Exporting
+
+On the **Analysis** screen, open a saved result. An **Export** row appears above it (it is hidden for an unsaved run). Type the absolute path of a new or empty folder and press **Export**; the status line lists what was written. A folder that already has files, a relative path and a folder inside the database are refused with a message, and nothing is written. From the command line:
+
+```
+python -m optical_trap_gui.cli --db <database> export --result <saved result name> --out <new or empty folder>
+```
+
+The route is `POST /api/analysis/results/{name}/export` with `{"dest": "<absolute folder>"}`; an unknown name gives 404 and a bad folder gives 400.
+
+### What is in the folder
+
+- `analysis.json`: a byte copy of the result's record (selection, processing version and `rupture_table` checksum of each session, edits, fit, table checksums, figure options).
+- `README.md`: the summary paragraph citing Figures 1–4, each figure with its caption below it, the provenance in sentences, and a list of the files.
+- `tables/`: every result table as Parquet (byte copies, so each SHA-256 equals the one in `analysis.json`) and as full-precision CSV, the fit as `fit.json`, and `figure4_left_off.csv` with the ruptured holds Figure 4 leaves off and the reason.
+- `figures/`: Figures 1–4 as PNG (200 dpi) and SVG, drawn with matplotlib from the same figure series and saved figure options as the screen, and `report.pdf` with the summary and provenance first and then each figure with its caption below it. Figure 4 keeps the PR 9 rule: holds that survived never appear, and ruptured holds without a hold mean force are left off and counted in the caption.
+- `viewer.html`: one offline file with the vendored Plotly.js inlined. It shows the summary, Figures 1–4 with their captions below them, axis min, max and label boxes with **Apply** and **Reset**, the provenance and the tables. It loads nothing from the network, has no links to traces and no controls that write anything.
+
+Raw instrument files and force-extension traces are never copied; they stay referenced by path and SHA-256 in the database.
+
+### Trying it on 11/19 and 12/02
+
+In the scratch database from PR 9 (both sessions processed at `v001`), save the combined selection, open it and export it to a new folder outside the database. `tables/dfs_groups.csv` has 28, 47, 21 and 17 events; `tables/constant_lifetimes.csv` lists the 19 ruptured 11/19 holds; Figure 4 plots 16 of them, its caption says 3 were left off, and `tables/figure4_left_off.csv` lists those 3. The survived Bead_3 hold appears nowhere.
+
+### Screenshot check
+
+`tools/check_export.mjs` opens an exported `viewer.html` from disk in a running headless Chrome at two window sizes and two pixel ratios, checks that each figure has data traces, a non-zero point count and a numbered caption, that the summary cites Figures 1–4, that no error line is shown and that the page made no network request, and saves full-page screenshots and `report.json`. It is not run in CI. For example `node tools/check_export.mjs /tmp/my_export/viewer.html /tmp/exportcheck --cdp-port 9222`.
+
+### Tests
+
+`tests/gui/test_export.py` runs in CI on synthetic rupture tables: the file list, byte copies and checksums, nothing written under the database, Figure 4's left-off holds, captions below figures and the summary citing each figure, non-blank figures that use the saved options, deterministic output, a self-contained viewer carrying the stored series, escaping of embedded text, refused destinations and changed tables, the route, the screen control and the CLI. `tests/gui/test_real_folder.py -k pr10` exports the saved combined result from a copy of the processed 11/19 and 12/02 database when `OTC_LEGACY_9NT_ROOT` is set, and does not touch Dropbox.
