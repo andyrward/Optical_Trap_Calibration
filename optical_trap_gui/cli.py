@@ -177,6 +177,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--nine-nt-files", metavar="DIR", help="Also write the 9NT-style dfs_summary/dfs_lifetime_transform/"
                    "dfs_fit files for this selection, its calibration-flag exclusion and its unweighted fit, to DIR.")
     s.add_argument("--tag", default="9NT", help="File tag for --nine-nt-files (default 9NT).")
+    s = sub.add_parser("export", help="Export a saved analysis result (figures, report PDF, tables, offline viewer.html) "
+                                      "to a new or empty folder you choose, outside the database.")
+    s.add_argument("--result", required=True, help="Name of the saved result (see <db>/analysis/results/).")
+    s.add_argument("--out", required=True, help="Absolute path of a new or empty folder to write the export to.")
     return p
 
 
@@ -253,6 +257,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.cmd == "analyze":
             _analyze(db, args, out)
+            return 0
+        if args.cmd == "export":
+            from .core import export as ex
+            if args.result not in ana.list_results(db):
+                raise LookupError(f"No saved result named {args.result!r}.")
+            r = ex.export_result(db.root / "analysis" / "results" / args.result, args.out)
+            if out:
+                out(r)
+            else:
+                print(f"Exported {r['result']} to {r['dest']} ({len(r['files'])} files; open viewer.html to view it offline).")
+                print("Nothing was written to the database, and no raw files were copied.")
             return 0
         if args.cmd == "calibration":
             sess = db.session(args.session)

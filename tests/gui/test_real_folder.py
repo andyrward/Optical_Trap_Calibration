@@ -761,3 +761,41 @@ def test_real_pr9_save_reopen_and_rerun(pr9_client):
     o = c.get(f"/api/analysis/results/{n}").json()
     assert o["series"] == live["series"] and o["record"]["figure_options"] == {"colour_by": "session"}
     assert c.post(f"/api/analysis/results/{n}/rerun").json()["tables_match"] is True
+
+
+# ---------------------------------------------------------------- exports and the offline viewer (PR 10); select with -k pr10
+def test_real_pr10_export_of_the_saved_combined_result(pr9_client, tmp_path):
+    import re
+
+    import pandas as pd
+
+    c, db = pr9_client
+    sel = c.post("/api/analysis/default-selection", json={"sessions": PR9_BOTH, "name": "combined_9NT"}).json()
+    n = c.post("/api/analysis/results", json={"selection": sel, "figure_options": {"colour_by": "session"}}).json()["name"]
+    before = _tree(db.root)
+    dest = tmp_path / "export_combined"
+    r = c.post(f"/api/analysis/results/{n}/export", json={"dest": str(dest)})
+    assert r.status_code == 200, r.text
+    assert _tree(db.root) == before and not (db.root / "analysis" / "exports").exists()
+    files = r.json()["files"]
+    assert {f.split("/")[0] for f in files} == {"README.md", "analysis.json", "viewer.html", "figures", "tables"}
+    assert all(f.split(".")[-1] in ("md", "json", "html", "png", "svg", "pdf", "csv", "parquet") for f in files)  # no raw files
+    res = db.root / "analysis" / "results" / n
+    assert (dest / "analysis.json").read_bytes() == (res / "analysis.json").read_bytes()
+    assert pd.read_csv(dest / "tables" / "dfs_groups.csv")["n"].tolist() == [28, 47, 21, 17]
+    cl = pd.read_csv(dest / "tables" / "constant_lifetimes.csv")
+    left = pd.read_csv(dest / "tables" / "figure4_left_off.csv")
+    assert len(cl) == 19 and len(left) == 3 and set(left["session"]) == {"2026-11-19"}
+    for rows in (cl, left):
+        assert (SURVIVED[0], SURVIVED[1], int(SURVIVED[2])) not in set(zip(rows["bead"], rows["run"], rows["cycle"]))
+    html = (dest / "viewer.html").read_text()
+    data = json.loads(re.search(r'<script id="otc-export-data" type="application/json">(.*?)</script>', html, re.S).group(1))
+    assert len(data["series"]["fig4"]["lifetimes"]) == 16 and data["series"]["fig4"]["n_left_off"] == 3
+    assert "3 of the 19 ruptured holds are left off this figure" in data["captions"]["fig4"]
+    readme = (dest / "README.md").read_text()
+    for i in (1, 2, 3, 4):
+        assert f"Figure {i}" in data["captions"]["summary"]
+        assert readme.index(f"![Figure {i}]") < readme.index(data["captions"][f"fig{i}"])
+    rec = json.loads((res / "analysis.json").read_text())
+    for s, v in rec["sources"].items():
+        assert v["tables"]["rupture_table"] in readme

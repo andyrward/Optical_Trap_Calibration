@@ -161,6 +161,8 @@ function axisApply(fig, layout, axes) {
       const lo = o[ax + "min"], hi = o[ax + "max"], lab = o[ax + "label"];
       if (lab) a.title = { text: lab };
       if (lo !== undefined && lo !== "" && hi !== undefined && hi !== "") {
+        if (!(isFinite(+lo) && isFinite(+hi))) continue;
+        if (isLogAxis(fig, ax) && !(+lo > 0 && +hi > 0 && +lo < +hi)) continue;  // a log axis needs positive limits; keep auto
         if (isLogAxis(fig, ax)) {
           Object.assign(a, logAxis({ title: a.title }, [+lo, +hi]));
           a.range = [Math.log10(+lo), Math.log10(+hi)];
@@ -312,8 +314,11 @@ function table(id, rows, cols, link) {
   $(id).innerHTML = rows.length ? `<thead><tr>${cols.map(([n]) => `<th>${esc(n)}</th>`).join("")}${link ? "<th></th>" : ""}</tr></thead><tbody>` +
     rows.map((r) => `<tr>${cols.map(([, k]) => `<td class="${typeof r[k] === "number" ? "num" : ""}${k === "cal_flag" && r[k] ? " flag" : ""}">${esc(typeof r[k] === "number" ? fmt(r[k], 5) : (r[k] ?? ""))}</td>`).join("")}${link ? `<td>${link(r)}</td>` : ""}</tr>`).join("") + "</tbody>" : "<tr><td>none</td></tr>";
 }
-function showResult(r, title) {
+function showResult(r, title, savedName = null) {
   st.last = r;
+  st.openName = savedName;  // only a saved result can be exported
+  $("an-export-row").hidden = !savedName;
+  $("an-export-status").textContent = "";
   $("an-out").hidden = false;
   $("an-out-title").textContent = title;
   const rec = r.record;
@@ -382,7 +387,7 @@ async function doRun() {
 }
 async function openResult(name) {
   try { const r = await api("GET", `/api/analysis/results/${enc(name)}`);
-    applyFigureOptions(r.record.figure_options); showResult(r, `Saved result ${name}`);
+    applyFigureOptions(r.record.figure_options); showResult(r, `Saved result ${name}`, name);
     say(`Opened ${name}; its checksums match. The figures are drawn from the stored tables, and the links use the versions it read.`, "ok"); }
   catch (e) { say(e.message, "err"); document.body.dataset.figures = "0"; }
 }
@@ -415,6 +420,15 @@ export function wireAnalysis() {
     catch (e) { say(e.message, "err"); }
   };
   $("an-load-preset").onclick = () => $("an-preset").value && loadPreset($("an-preset").value).catch((e) => say(e.message, "err"));
+  $("an-export").onclick = async () => {
+    const n = st.openName, dest = $("an-export-dest").value.trim(), out = $("an-export-status");
+    if (!n) { out.textContent = "Open a saved result first; only saved results can be exported."; out.className = "status err"; return; }
+    if (!dest) { out.textContent = "Type the absolute path of a new or empty folder to export to."; out.className = "status err"; return; }
+    out.textContent = "Exporting…"; out.className = "status";
+    try { const r = await api("POST", `/api/analysis/results/${enc(n)}/export`, { dest });
+      out.textContent = `Exported ${r.result} to ${r.dest}: ${r.files.length} files (open viewer.html there to view it offline).`; out.className = "status ok"; }
+    catch (e) { out.textContent = e.message; out.className = "status err"; }
+  };
   $("an-open").onclick = () => $("an-result").value && openResult($("an-result").value);
   $("an-rerun").onclick = async () => {
     const n = $("an-result").value; if (!n) return;

@@ -13,6 +13,7 @@ from fastapi import Body, FastAPI
 
 from ..core import analysis as A
 from ..core import analysis_figures as AF
+from ..core import export as EX
 
 
 def _clean(v):
@@ -160,6 +161,16 @@ def register(app: FastAPI, state) -> None:
             if other is None or not other.reset_index(drop=True).astype(object).equals(df.reset_index(drop=True).astype(object)):
                 diffs.append(t)
         return {"name": name, "tables_match": not diffs, "tables_differing": diffs}
+
+    @app.post("/api/analysis/results/{name}/export")
+    def export(name: str, body: dict = Body(...)):
+        """Write the export bundle of a saved result to the folder the user chose (never under the database)."""
+        if not isinstance(body, dict):
+            raise ValueError("The request body must be an object with the export folder in \"dest\".")
+        dest = body.get("dest")
+        if not isinstance(dest, str) or not dest.strip():
+            raise ValueError("Choose the folder to export to (\"dest\"); there is no default.")
+        return EX.export_result(_result_path(name), dest)
 
     # ------------------------------------------------------------------ presets
     @app.get("/api/analysis/presets")
