@@ -192,14 +192,17 @@ def test_cli_subcommands_and_options_in_the_guide_exist():
 def test_the_guide_names_every_cli_subcommand():
     _, subs = _subparsers()
     text = GUIDE.read_text()
-    missing = [n for n in subs if f"cli {n}" not in text and f"`{n}" not in text]
+    # A complete backticked name is `name` or `name ...` (not a prefix of `namex` or `skipped`).
+    # `cli {n}` covers a code-block line; `|skip ` covers `reject|skip`.
+    missing = [n for n in subs if f"cli {n}" not in text and not re.search(rf"`{re.escape(n)}(?:`|\s)", text)
+               and f"|{n} " not in text]
     assert not missing, missing
 
 
 def test_server_options_in_the_guide_exist():
     opts = _options(server_app.build_parser())
     for flag in ("--port", "--db", "--config", "--no-browser"):
-        assert flag in opts and f"`{flag}" in GUIDE.read_text()
+        assert flag in opts and f"`{flag}`" in GUIDE.read_text()
 
 
 def test_the_calibration_fit_choice_is_spelled_as_in_the_code():
