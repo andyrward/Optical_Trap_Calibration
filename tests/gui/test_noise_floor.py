@@ -113,6 +113,14 @@ def test_sigma_flags():
     assert cal.evaluate_flags({**base, "fit_model": LEGACY_FIT, "sigma_noise_nm": 0.0}, s) == []
 
 
+def test_zero_psd_values_are_refused_not_weighted():
+    f = np.linspace(1.0, 700.0, 64)
+    y = cal.aliased_psd_model(f, 2e-5, 30.0, 1400.0, 4.0)
+    y[10] = 0.0
+    with pytest.raises(CalibrationError, match="zero or non-finite"):
+        cal.fit_aliased_psd_noise_floor(f, y, 1400.0, f > 20, blocks=64, sigma_upper_nm=20.0)
+
+
 def test_default_is_noise_and_unknown_model_is_refused():
     assert CalibrationSettings().fit_model == NOISE_FIT and cal.FIT_MODELS == (NOISE_FIT, LEGACY_FIT)
     with pytest.raises(CalibrationError, match="fit_model must be one of"):

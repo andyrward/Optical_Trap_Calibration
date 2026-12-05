@@ -146,6 +146,10 @@ def fit_aliased_psd_noise_floor(freq: np.ndarray, psd: np.ndarray, fs: float, ma
     f, y = np.asarray(freq, float)[mask], np.asarray(psd, float)[mask]
     if f.size < 6:
         raise CalibrationError("Too few PSD points in the fit window for the noise-floor fit.")
+    if not np.all(np.isfinite(y) & (y > 0)):
+        # The weights are S/sqrt(blocks); a zero or non-finite PSD value (e.g. a constant trace) has no usable weight.
+        raise CalibrationError("The PSD has zero or non-finite values in the fit window; the noise-floor fit needs "
+                               "positive PSD values (is the calibration trace constant?).")
     nb = np.sqrt(float(blocks))
 
     def model(ff, g, fc, sig):
