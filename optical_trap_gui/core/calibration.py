@@ -146,10 +146,8 @@ def fit_aliased_psd_noise_floor(freq: np.ndarray, psd: np.ndarray, fs: float, ma
     f, y = np.asarray(freq, float)[mask], np.asarray(psd, float)[mask]
     if f.size < 6:
         raise CalibrationError("Too few PSD points in the fit window for the noise-floor fit.")
-    if not np.all(np.isfinite(y) & (y > 0)):
-        # The weights are S/sqrt(blocks); a zero or non-finite PSD value (e.g. a constant trace) has no usable weight.
-        raise CalibrationError("The PSD has zero or non-finite values in the fit window; the noise-floor fit needs "
-                               "positive PSD values (is the calibration trace constant?).")
+    if not np.all(np.isfinite(y)):
+        raise CalibrationError("The PSD has non-finite values in the fit window; the noise-floor fit needs finite PSD values.")
     nb = np.sqrt(float(blocks))
 
     def model(ff, g, fc, sig):
@@ -158,7 +156,12 @@ def fit_aliased_psd_noise_floor(freq: np.ndarray, psd: np.ndarray, fs: float, ma
     lb = [gamma_lower, 0.0, 0.0]
     ub = [1e-4, 1000.0, max(float(sigma_upper_nm), 1e-6)]
     p = np.array([2e-5, 100.0, min(1.0, ub[2] / 2)], dtype=float)
-    w = y / nb
+    weight_floor = np.finfo(float).eps * max(float(np.max(np.abs(y))), 1.0) / nb
+
+    def clipped_weights(values):
+        return np.maximum(np.asarray(values, float) / nb, weight_floor)
+
+    w = clipped_weights(y)
     converged, rounds, cov = False, 0, None
     for rounds in range(1, max_rounds + 1):
         try:
@@ -170,7 +173,7 @@ def fit_aliased_psd_noise_floor(freq: np.ndarray, psd: np.ndarray, fs: float, ma
         if done:
             converged = True
             break
-        w = model(f, *p) / nb
+        w = clipped_weights(model(f, *p))
     with np.errstate(invalid="ignore"):
         se = np.sqrt(np.diag(cov)) if cov is not None else np.full(3, np.nan)
     resid = (y - model(f, *p)) / w
