@@ -220,6 +220,76 @@ async function openCalBead(s, bead) {
 }
 $("cal-session").onchange = (e) => openCalSession(e.target.value);
 
+// ------------------------------------------------------------------ folder browser dialog
+let _browseTarget = null;  // id of the input to fill
+let _browseCSV = false;    // true when browsing for a CSV file (legacy calibration CSV)
+
+async function _browseLoad(path) {
+  say("browse-status", "Loading…", "info");
+  try {
+    const qs = new URLSearchParams();
+    if (path) qs.set("path", path);
+    if (_browseCSV) qs.set("files", "csv");
+    const d = await api("GET", "/api/fs/list?" + qs.toString());
+    $("browse-path").textContent = d.path;
+    $("browse-up").disabled = !d.parent;
+    $("browse-up").dataset.path = d.parent || "";
+
+    // Drive roots (Windows only)
+    if (d.drives) {
+      $("browse-drives").hidden = false;
+      $("browse-drives").innerHTML = d.drives.map((dr) =>
+        `<button class="browse-drive" data-path="${esc(dr)}">${esc(dr)}</button>`).join("");
+      for (const b of $("browse-drives").querySelectorAll(".browse-drive")) b.onclick = () => _browseLoad(b.dataset.path);
+    } else { $("browse-drives").hidden = true; }
+
+    // Subfolders
+    $("browse-list").innerHTML = d.subfolders.length
+      ? d.subfolders.map((f) =>
+          `<li><button class="browse-item${f.is_database ? " browse-db" : ""}" data-path="${esc(f.path)}">${esc(f.name)}/</button></li>`
+        ).join("")
+      : "<li><i style='padding:4px 14px;font-size:12px;color:#888'>no subfolders</i></li>";
+    for (const b of $("browse-list").querySelectorAll(".browse-item")) b.onclick = () => _browseLoad(b.dataset.path);
+
+    // CSV files (only shown when browsing for a CSV file)
+    if (d.csv_files !== undefined) {
+      $("browse-csv-section").hidden = false;
+      $("browse-csv-list").innerHTML = d.csv_files.length
+        ? d.csv_files.map((f) =>
+            `<li><button class="browse-csv-item" data-path="${esc(f.path)}">${esc(f.name)}</button></li>`
+          ).join("")
+        : "<li><i style='padding:4px 14px;font-size:12px;color:#888'>no CSV files here</i></li>";
+      for (const b of $("browse-csv-list").querySelectorAll(".browse-csv-item")) b.onclick = () => {
+        if (_browseTarget) $(_browseTarget).value = b.dataset.path;
+        $("browse-dialog").close();
+      };
+    } else { $("browse-csv-section").hidden = true; }
+
+    say("browse-status", "");
+  } catch (e) { say("browse-status", e.message, "err"); }
+}
+
+function openBrowse(inputId, csv = false) {
+  _browseTarget = inputId;
+  _browseCSV = csv;
+  $("browse-choose").hidden = csv;
+  $("browse-dialog").showModal();
+  _browseLoad($(inputId).value.trim() || null);
+}
+
+$("browse-up").onclick = () => _browseLoad($("browse-up").dataset.path || null);
+$("browse-cancel").onclick = () => $("browse-dialog").close();
+$("browse-choose").onclick = () => {
+  if (_browseTarget) $(_browseTarget).value = $("browse-path").textContent;
+  $("browse-dialog").close();
+};
+$("browse-dbroot").onclick = () => openBrowse("dbroot");
+$("browse-remap-root").onclick = () => openBrowse("remap-root");
+$("browse-scan-raw").onclick = () => openBrowse("scan-raw");
+$("browse-scan-legacy").onclick = () => openBrowse("scan-legacy");
+$("browse-scan-legacy-cal").onclick = () => openBrowse("scan-legacy-cal", true);
+$("browse-an-export-dest").onclick = () => openBrowse("an-export-dest");
+
 // ------------------------------------------------------------------ router
 async function render() {
   const { view, params } = route();

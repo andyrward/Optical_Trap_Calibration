@@ -76,9 +76,9 @@ The code only reads and writes the local folder. It never calls Dropbox. One use
 
 ### Settings screen
 
-The Settings screen shows the configured database root and suggests the `OTC_Database` subfolder of the Dropbox "Reports" folder. Enter that folder's local path on this machine (on a Mac it is usually under `~/Library/CloudStorage/Dropbox…/` or `~/Dropbox/`; the app does not guess it). **Use and save to config** writes `db_root` to the config file named above and creates nothing. **Create database here** creates an empty database in that folder only when you press it, and it refuses a folder that already holds a database. The app never creates the folder on Dropbox by itself.
+The Settings screen shows the configured database root and suggests the `OTC_Database` subfolder of the Dropbox "Reports" folder. Enter that folder's local path on this machine (on a Mac it is usually under `~/Library/CloudStorage/Dropbox…/` or `~/Dropbox/`; the app does not guess it), or press **Browse…** next to the database folder box to open the folder browser (see [Browse buttons](#browse-buttons)). **Use and save to config** writes `db_root` to the config file named above and creates nothing. **Create database here** creates an empty database in that folder only when you press it, and it refuses a folder that already holds a database. The app never creates the folder on Dropbox by itself.
 
-The same screen lists committed sessions and lets you remap a session's raw folder on this machine. A remap is refused when the files in the new folder do not match the session's manifest.
+The same screen lists committed sessions and lets you remap a session's raw folder on this machine. Press **Browse…** next to the remap field to browse for the new raw folder. A remap is refused when the files in the new folder do not match the session's manifest.
 
 ## Import a session
 
@@ -96,7 +96,11 @@ Run types that the scan cannot decide from the params file and the file name are
 
 ### The import screen
 
-Enter a raw session folder (for example the local copy of `2026_12_02_9Zipper_unzipping/raw`) and the session date, then **Scan folder**. A scan writes only to `staging/`. Opening an item shows its summary, the raw trace (track-1 position, with trap power from the `_Voltage.dat` file on a second axis; long traces are drawn as the minimum and maximum of each bucket), and, after **Process**, the proposal. For a calibration item the proposal shows the fit values, an interactive log-log PSD with the fit, and the stored PSD-fit figure. Opening an item counts as viewing it. **Approve**, **Reject** and **Skip** (the last two need a reason) and the run-type and key labels call the library directly. **Commit approved items** writes only approved items to the master store.
+Enter a raw session folder (for example the local copy of `2026_12_02_9Zipper_unzipping/raw`) and the session date, then **Scan folder**. Press **Browse…** next to the raw folder box to open the folder browser instead of typing the path. A scan writes only to `staging/`. Opening an item shows its summary, the raw trace (track-1 position, with trap power from the `_Voltage.dat` file on a second axis; long traces are drawn as the minimum and maximum of each bucket), and, after **Process**, the proposal. For a calibration item the proposal shows the fit values, an interactive log-log PSD with the fit, and the stored PSD-fit figure. Opening an item counts as viewing it. **Approve**, **Reject** and **Skip** (the last two need a reason) and the run-type and key labels call the library directly. **Commit approved items** writes only approved items to the master store.
+
+### Browse buttons
+
+Every path input in the app has a **Browse…** button that opens a small server-side folder browser. The browser lists the subfolders of the current path in sorted order; folders that contain a `database.json` are marked with a 🗄 symbol. Use **↑ Up** to go to the parent folder, click a subfolder to navigate into it, and **Choose this folder** to fill the text box with the chosen folder path. For the legacy calibration CSV input, clicking a `.csv` file fills the box with that file's path instead. The text boxes stay editable; typing still works. The browser is read-only and never creates, renames or deletes anything.
 
 ### Item statuses
 
