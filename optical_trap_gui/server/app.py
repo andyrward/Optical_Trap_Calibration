@@ -170,7 +170,7 @@ def create_app(db_root: str | Path | None = None, *, config_path: str | Path | N
         if path is None:
             base = Path.home()
         else:
-            p = Path(path)
+            p = Path(path).expanduser()
             if not p.is_absolute():
                 raise ValueError(f"Path must be absolute: {path!r}")
             base = p.resolve()
@@ -192,8 +192,12 @@ def create_app(db_root: str | Path | None = None, *, config_path: str | Path | N
             except OSError:
                 continue
             if is_dir:
+                try:
+                    is_database = (e / "database.json").is_file()
+                except OSError:
+                    is_database = False
                 subfolders.append({"name": e.name, "path": str(e),
-                                   "is_database": (e / "database.json").is_file()})
+                                   "is_database": is_database})
 
         parent = base.parent
         result: dict[str, Any] = {"path": str(base),
@@ -206,8 +210,17 @@ def create_app(db_root: str | Path | None = None, *, config_path: str | Path | N
                                  if Path(f"{d}:\\").exists()]
 
         if files == "csv":
-            result["csv_files"] = [{"name": e.name, "path": str(e)}
-                                    for e in entries if e.is_file() and e.suffix.lower() == ".csv"]
+            csv_files = []
+            for e in entries:
+                if e.suffix.lower() != ".csv":
+                    continue
+                try:
+                    is_file = e.is_file()
+                except OSError:
+                    continue
+                if is_file:
+                    csv_files.append({"name": e.name, "path": str(e)})
+            result["csv_files"] = csv_files
 
         return result
 

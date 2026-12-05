@@ -95,6 +95,51 @@ def test_fs_list_csv_files(client, tmp_path):
         assert entry["path"].endswith(entry["name"])
 
 
+def test_fs_list_database_check_ignores_oserror(client, tmp_path, monkeypatch):
+    c, _ = client
+    root = tmp_path / "fs_db_error"
+    db_child = root / "database_child"
+    db_child.mkdir(parents=True)
+    marker = db_child / "database.json"
+
+    from pathlib import Path
+    original_is_file = Path.is_file
+
+    def guarded_is_file(self):
+        if self == marker:
+            raise OSError("unreadable marker")
+        return original_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", guarded_is_file)
+    r = c.get("/api/fs/list", params={"path": str(root)})
+    assert r.status_code == 200
+    folders = {f["name"]: f for f in r.json()["subfolders"]}
+    assert folders["database_child"]["is_database"] is False
+
+
+def test_fs_list_csv_check_ignores_oserror(client, tmp_path, monkeypatch):
+    c, _ = client
+    root = tmp_path / "fs_csv_error"
+    root.mkdir()
+    unreadable = root / "unreadable.csv"
+    readable = root / "readable.csv"
+    unreadable.write_text("x")
+    readable.write_text("x")
+
+    from pathlib import Path
+    original_is_file = Path.is_file
+
+    def guarded_is_file(self):
+        if self == unreadable:
+            raise OSError("unreadable entry")
+        return original_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", guarded_is_file)
+    r = c.get("/api/fs/list", params={"path": str(root), "files": "csv"})
+    assert r.status_code == 200
+    assert [f["name"] for f in r.json()["csv_files"]] == ["readable.csv"]
+
+
 def test_fs_list_no_csv_key_without_files_param(client, tmp_path):
     c, base = client
     root = tmp_path / "fs_nocsv"
@@ -126,6 +171,17 @@ def test_fs_list_relative_path_is_400(client):
     r = c.get("/api/fs/list", params={"path": "relative/path"})
     assert r.status_code == 400
     assert "absolute" in r.json()["error"].lower()
+
+
+def test_fs_list_expands_tilde_path(client, tmp_path, monkeypatch):
+    c, _ = client
+    home = tmp_path / "home"
+    root = home / "browse_root"
+    root.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    r = c.get("/api/fs/list", params={"path": "~/browse_root"})
+    assert r.status_code == 200
+    assert r.json()["path"] == str(root)
 
 
 def test_fs_list_creates_nothing(client, tmp_path):
@@ -162,3 +218,10 @@ def test_page_has_browse_buttons_for_all_six_inputs(client):
     for btn_id in ("browse-dbroot", "browse-remap-root", "browse-scan-raw",
                    "browse-scan-legacy", "browse-scan-legacy-cal", "browse-an-export-dest"):
         assert f'id="{btn_id}"' in page, f"missing Browse button: {btn_id!r}"
+
+
+def test_page_browse_close_button_has_accessible_label(client):
+    c, _ = client
+    page = c.get("/").text
+    assert 'id="browse-cancel"' in page
+    assert 'aria-label="Close folder browser"' in page
