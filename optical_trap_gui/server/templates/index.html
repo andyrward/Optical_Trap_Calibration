@@ -51,6 +51,10 @@
         <label>Raw folder<input id="scan-raw" size="60"></label>
         <label>Session<input id="scan-session" size="12" placeholder="YYYY-MM-DD"></label>
         <label>Notes<input id="scan-notes" size="24"></label>
+        <label>Calibration fit<select id="scan-fit-model">
+          <option value="aliased_lorentzian_noise_floor" selected>aliased Lorentzian + noise floor (default)</option>
+          <option value="aliased_lorentzian">aliased Lorentzian (previous fit)</option>
+        </select></label>
       </div>
       <details><summary>Legacy conversion (optional)</summary>
         <label>Legacy outputs folder<input id="scan-legacy" size="60"></label>

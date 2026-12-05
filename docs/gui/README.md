@@ -166,7 +166,7 @@ automatically the first time the database is opened.
 
 ## Calibration from raw (PR 3)
 
-Processing a staged calibration file fits it the same way as `cal_session.py`: track 1, x = (col1 + col3)/2 in nm,
+Processing a staged calibration file with the previous fit (`fit_model=aliased_lorentzian`; the default is now the noise-floor fit below) fits it the same way as `cal_session.py`: track 1, x = (col1 + col3)/2 in nm,
 sentinel frames (-30.27) interpolated, the toolbox `compute_averaged_psd` and `fit_aliased_psd` (64 blocks, 20 Hz
 cutoff, 90-120 Hz notch), k = 2 pi gamma fc, k/mW from the calibration `_Voltage.dat`, and the equipartition check
 kBT / var(x) with kBT = 4.114 pN nm. A bead only ever uses its own calibration: `Session.active_calibration(bead)` raises
@@ -563,3 +563,24 @@ In the scratch database from PR 9 (both sessions processed at `v001`), save the 
 ### Tests
 
 `tests/gui/test_export.py` runs in CI on synthetic rupture tables: the file list, byte copies and checksums, nothing written under the database, Figure 4's left-off holds, captions below figures and the summary citing each figure, non-blank figures that use the saved options, deterministic output, a self-contained viewer carrying the stored series, escaping of embedded text, refused destinations and changed tables, the route, the screen control and the CLI. `tests/gui/test_real_folder.py -k pr10` exports the saved combined result from a copy of the processed 11/19 and 12/02 database when `OTC_LEGACY_9NT_ROOT` is set, and does not touch Dropbox.
+
+## PSD fit with a detector noise floor (issue #64)
+
+New calibrations use the fit model `aliased_lorentzian_noise_floor` by default. It is the same aliased, exposure-filtered Lorentzian as before (model kBT 4.1, 0.650 ms exposure, ±40 aliases) plus a flat white noise floor 2σ²Δt, with Δt = 1/fs and σ in nm fitted with γ and fc. The floor is not multiplied by the exposure filter and does not fold, because detector noise is added after the camera averages the position. The fit is weighted least squares on the averaged PSD with model-based weights S_fit(f)/√blocks: the first round weights by the measured PSD, and later rounds weight by the previous fit until the parameters stop changing (at most `weight_max_rounds` rounds). The record stores `fit_objective = weighted_model_psd_over_sqrt_blocks`, σ and its standard error, the standard errors of γ and fc, the floor level, the number of rounds, whether they converged, and the reduced χ². Equipartition uses kBT / (var(x) − σ²); the uncorrected kBT / var(x) is kept as `k_equipartition_uncorrected_pn_nm`.
+
+The previous fit stays available as `aliased_lorentzian`. Select it per scan with `scan --cal-setting fit_model=aliased_lorentzian`, the "Calibration fit" menu on the import screen, or `"cal_settings": {"fit_model": "aliased_lorentzian"}` in `POST /api/imports`. An import staged before this change has no `fit_model` in its `staging.json` and keeps the previous fit. Refitting a bead with the other model adds a new version (for example `v002`); `v001`, its figure and arrays, and every processing version and saved result made with it are never changed. The calibration screen lists both versions with their fit model and σ.
+
+| Setting | Default | Flag when (noise-floor fit only) |
+| --- | --- | --- |
+| `sigma_bound_nm` | 0.001 | σ is at its lower bound (within this many nm of 0) |
+| `sigma_max_rel_se` | 0.25 | σ is poorly constrained: standard error / σ is above it |
+| — | — | σ² is not smaller than var(x), so equipartition is not computed |
+| `weight_max_rounds` | 20 | the weight iterations did not converge |
+
+A flagged fit is kept and can be approved with its flag, as for the other flags; another fit, bead or version is never substituted.
+
+`tools/compare_calibration_versions.py --db <database> --out <folder outside it>` reads two stored versions per bead (by default the newest previous-fit raw version and the newest noise-floor version, or `--before`/`--after`) and writes the before/after table, Figures 1–3 (PSDs with both fits and the floor, residuals, and k, fc and σ per bead) and `report.md` with numbered captions below the figures. It never refits and never writes to the database. It is not run in CI.
+
+### Tests
+
+`tests/gui/test_noise_floor.py` runs in CI on synthetic traces: the model against `filtpsdaliased` at σ = 0, the floor level, σ and k recovered from eight traces with 4 nm of white noise, a trace without noise flagged and kept, equipartition, the previous fit selected explicitly giving the toolbox numbers, the default and refused settings, an old `staging.json`, versions `v001` → `v002` with `v001` unchanged, a run processed under `v001` refused after the refit, the CLI, the route, the form, the calibration history and the compare tool. The synthetic calibration files of the shared fixtures now carry 4 nm of white noise, which is about what the real tracker shows. With `OTC_LEGACY_9NT_ROOT` set, `tests/gui/test_real_folder.py -k noisefloor` fits each of the seven beads' own files with the default, and the tests that compare against the stored CSVs and the original script select the previous fit explicitly.

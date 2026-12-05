@@ -6,6 +6,10 @@ from optical_trap_gui.core.calibration import CalibrationError, CalibrationSetti
 
 from .synthetic_import import write_cal
 
+# These tests pin the toolbox fit (the fit before issue #64), selected explicitly now that the noise-floor fit is the
+# default; tests/gui/test_noise_floor.py covers the default.
+LEGACY = CalibrationSettings(fit_model=cal.LEGACY_FIT)
+
 
 @pytest.fixture(scope="module")
 def fits(tmp_path_factory):
@@ -16,7 +20,7 @@ def fits(tmp_path_factory):
                      "b_sent": dict(seed=6, fc=35.0, k=0.006, sentinels=2),
                      "noisy": dict(seed=4, white_noise_nm=15.0), "drift": dict(seed=6, drift_nm=40.0)}.items():
         write_cal(d / name, **kw)
-        out[name] = (kw, calibrate_bead("s1", "Bead_2", d / name, "cal100mw.dat"))
+        out[name] = (kw, calibrate_bead("s1", "Bead_2", d / name, "cal100mw.dat", LEGACY))
     return d, out
 
 
@@ -60,9 +64,10 @@ def test_gamma_at_lower_bound_is_flagged():
 
 def test_thresholds_are_settings(fits):
     d, out = fits
-    tight = calibrate_bead("s1", "Bead_2", d / "b", "cal100mw.dat", CalibrationSettings(max_rms_log10=0.01))
+    tight = calibrate_bead("s1", "Bead_2", d / "b", "cal100mw.dat", CalibrationSettings(max_rms_log10=0.01, fit_model=cal.LEGACY_FIT))
     assert "fit residual" in tight.record["cal_flag"] and tight.record["setting_max_rms_log10"] == 0.01
-    lenient = calibrate_bead("s1", "Bead_2", d / "b_sent", "cal100mw.dat", CalibrationSettings(max_sentinel_frames=2))
+    lenient = calibrate_bead("s1", "Bead_2", d / "b_sent", "cal100mw.dat",
+                             CalibrationSettings(max_sentinel_frames=2, fit_model=cal.LEGACY_FIT))
     assert lenient.record["cal_flag"] == ""
 
 
@@ -77,7 +82,7 @@ def test_the_toolbox_fit_is_the_code_path(fits, monkeypatch):
 
     monkeypatch.setattr(cal, "fit_aliased_psd", spy)
     d, _ = fits
-    calibrate_bead("s1", "Bead_2", d / "a", "cal100mw.dat")
+    calibrate_bead("s1", "Bead_2", d / "a", "cal100mw.dat", LEGACY)
     assert len(calls) == 2 and calls[0] == {"low_freq_cutoff": 20.0, "notch_low": 90.0, "notch_high": 120.0}
 
 

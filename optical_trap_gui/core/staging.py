@@ -204,10 +204,13 @@ class StagingImport:
                       "session_value": legacy_session_value or session}
             src = LegacySource(Path(legacy["root"]), legacy["session_value"], Path(legacy["cal_csv"]) if legacy["cal_csv"] else None)
             legacy["resolved"] = src.describe()
-        sdir.mkdir(parents=True)
         if isinstance(cal_settings, Mapping):
-            cal_settings = cal.CalibrationSettings(**cal_settings)
+            try:
+                cal_settings = cal.settings_from_mapping(dict(cal_settings))
+            except cal.CalibrationError as exc:
+                raise StagingError(f"Calibration settings refused: {exc}") from exc
         cal_settings = cal_settings or cal.CalibrationSettings()
+        sdir.mkdir(parents=True)
         if not isinstance(processing_settings, proc.ProcessingSettings):
             processing_settings = proc.ProcessingSettings.from_record(processing_settings)
         data = {"staging_schema": STAGING_SCHEMA, "cal_settings": dataclasses.asdict(cal_settings),
@@ -277,7 +280,10 @@ class StagingImport:
 
     @property
     def cal_settings(self) -> cal.CalibrationSettings:
-        return cal.CalibrationSettings(**self.data.get("cal_settings", {}))
+        d = dict(self.data.get("cal_settings", {}))
+        # An import staged before the noise-floor fit (issue #64) has no fit_model; it was scanned with the toolbox fit.
+        d.setdefault("fit_model", cal.LEGACY_FIT)
+        return cal.CalibrationSettings(**d)
 
     @property
     def processing_settings(self) -> proc.ProcessingSettings:
@@ -461,8 +467,8 @@ class StagingImport:
         write_parquet(res.psd, folder / "psd.parquet")
         fig = cal.write_psd_figure(res.record, res.psd, folder / "psd_fit.png")
         keys = ("fc_clean_hz", "k_pn_nm_clean", "k_per_mw_clean", "power_mw", "equipartition_over_psd",
-                "rms_log10_clean", "n_sentinel_frames", "cal_flag")
-        return {"figure": str(fig.relative_to(self.dir)), "record": {k: res.record[k] for k in keys},
+                "rms_log10_clean", "n_sentinel_frames", "cal_flag", "fit_model", "sigma_noise_nm", "sigma_noise_se_nm")
+        return {"figure": str(fig.relative_to(self.dir)), "record": {k: res.record[k] for k in keys if k in res.record},
                 "caption": res.caption}
 
     def _build_calibration_payload(self, it: dict[str, Any], lg: LegacySource | None) -> dict[str, Any]:
@@ -485,9 +491,11 @@ class StagingImport:
                         "detail": f"old calibration row found (cal_flag={flag!r}); raw refit fc = "
                                   f"{fit['record']['fc_clean_hz']:.2f} Hz, k/mW = {fit['record']['k_per_mw_clean']:.4e}"}
         flag = fit["record"]["cal_flag"]
+        sig = fit["record"].get("sigma_noise_nm")
+        noise = f", noise σ = {sig:.2f} nm" if sig is not None else ""
         return {**base, "kind": "raw_calibration", "cal_flag": flag,
                 "detail": f"fc = {fit['record']['fc_clean_hz']:.2f} Hz, k = {fit['record']['k_pn_nm_clean']:.6f} pN/nm, "
-                          f"k/mW = {fit['record']['k_per_mw_clean']:.4e}; flags: {flag or 'none'}"}
+                          f"k/mW = {fit['record']['k_per_mw_clean']:.4e}{noise}; flags: {flag or 'none'}"}
 
     def figure_path(self, item_id: str) -> Path | None:
         """Absolute path of the PSD-fit PNG from the last process step, or None."""
