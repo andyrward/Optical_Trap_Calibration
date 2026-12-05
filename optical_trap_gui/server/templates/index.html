@@ -29,6 +29,7 @@
       <div class="row">
         <button id="save-root">Use and save to config</button>
         <button id="create-db">Create database here</button>
+        <button id="browse-dbroot" type="button">Browse…</button>
       </div>
       <div class="status" id="settings-status"></div>
     </div>
@@ -38,6 +39,7 @@
       <div class="row">
         <select id="remap-session"></select>
         <input id="remap-root" size="70" placeholder="new local raw folder for this session">
+        <button id="browse-remap-root" type="button">Browse…</button>
         <button id="remap">Remap raw root (this machine)</button>
       </div>
       <div class="status" id="sessions-status"></div>
@@ -49,6 +51,7 @@
     <div class="panel">
       <div class="row">
         <label>Raw folder<input id="scan-raw" size="60"></label>
+        <button id="browse-scan-raw" type="button">Browse…</button>
         <label>Session<input id="scan-session" size="12" placeholder="YYYY-MM-DD"></label>
         <label>Notes<input id="scan-notes" size="24"></label>
         <label>Calibration fit<select id="scan-fit-model">
@@ -58,7 +61,9 @@
       </div>
       <details><summary>Legacy conversion (optional)</summary>
         <label>Legacy outputs folder<input id="scan-legacy" size="60"></label>
+        <button id="browse-scan-legacy" type="button">Browse…</button>
         <label>Legacy calibration CSV<input id="scan-legacy-cal" size="60"></label>
+        <button id="browse-scan-legacy-cal" type="button">Browse…</button>
       </details>
       <div class="row">
         <button id="scan">Scan folder (writes only staging)</button>
@@ -280,6 +285,7 @@
       <h3 id="an-out-title">Result</h3>
       <div class="row" id="an-export-row" hidden>
         <label>Export this saved result to folder <input id="an-export-dest" size="48" placeholder="absolute path of a new or empty folder"></label>
+        <button id="browse-an-export-dest" type="button">Browse…</button>
         <button id="an-export">Export</button>
         <span class="status" id="an-export-status"></span>
       </div>
@@ -303,6 +309,23 @@
   </section>
 </main>
 <footer>localhost only · single user · code {{ version }} · Plotly.js 2.35.2 (served locally)</footer>
+<dialog id="browse-dialog" aria-label="Folder browser">
+  <div class="browse-bar">
+    <button id="browse-up" type="button" title="Go to parent folder">↑ Up</button>
+    <span id="browse-path" class="browse-path"></span>
+    <button id="browse-cancel" type="button" aria-label="Close folder browser" title="Close">✕</button>
+  </div>
+  <div id="browse-drives" class="browse-drives" hidden></div>
+  <ul id="browse-list" class="browse-list"></ul>
+  <div id="browse-csv-section" hidden>
+    <p class="hint">CSV files in this folder:</p>
+    <ul id="browse-csv-list" class="browse-list browse-csv-list"></ul>
+  </div>
+  <div class="row">
+    <button id="browse-choose" type="button">Choose this folder</button>
+    <div class="status" id="browse-status"></div>
+  </div>
+</dialog>
 <script type="module" src="/static/app.js"></script>
 </body>
 </html>

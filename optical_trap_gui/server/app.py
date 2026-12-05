@@ -163,6 +163,67 @@ def create_app(db_root: str | Path | None = None, *, config_path: str | Path | N
     async def index(request: Request):
         return templates.TemplateResponse(request, "index.html", {"version": __version__, "plotly_js": PLOTLY_JS})
 
+    # ------------------------------------------------------------------ read-only filesystem browser
+    @app.get("/api/fs/list")
+    def fs_list(path: str | None = None, files: str | None = None):
+        """List subfolders (and optionally CSV files) of an absolute path. Read-only: creates nothing."""
+        if path is None:
+            base = Path.home()
+        else:
+            p = Path(path).expanduser()
+            if not p.is_absolute():
+                raise ValueError(f"Path must be absolute: {path!r}")
+            base = p.resolve()
+
+        if not base.exists():
+            raise FileNotFoundError(f"No such directory: {base}")
+        if not base.is_dir():
+            raise ValueError(f"Not a directory: {base}")
+
+        try:
+            entries = sorted(base.iterdir(), key=lambda e: e.name.lower())
+        except PermissionError as exc:
+            raise ValueError(f"Cannot read directory {base}: {exc}") from exc
+
+        subfolders: list[dict[str, Any]] = []
+        for e in entries:
+            try:
+                is_dir = e.is_dir()
+            except OSError:
+                continue
+            if is_dir:
+                try:
+                    is_database = (e / "database.json").is_file()
+                except OSError:
+                    is_database = False
+                subfolders.append({"name": e.name, "path": str(e),
+                                   "is_database": is_database})
+
+        parent = base.parent
+        result: dict[str, Any] = {"path": str(base),
+                                   "parent": str(parent) if parent != base else None,
+                                   "subfolders": subfolders}
+
+        if sys.platform == "win32":
+            import string
+            result["drives"] = [f"{d}:\\" for d in string.ascii_uppercase
+                                 if Path(f"{d}:\\").exists()]
+
+        if files == "csv":
+            csv_files = []
+            for e in entries:
+                if e.suffix.lower() != ".csv":
+                    continue
+                try:
+                    is_file = e.is_file()
+                except OSError:
+                    continue
+                if is_file:
+                    csv_files.append({"name": e.name, "path": str(e)})
+            result["csv_files"] = csv_files
+
+        return result
+
     # ------------------------------------------------------------------ settings and database
     @app.get("/api/status")
     def status():
