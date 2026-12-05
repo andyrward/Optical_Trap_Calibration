@@ -23,6 +23,10 @@ The Python port mirrors the original MATLAB physics and defaults, including:
 - default fit exclusion: frequencies below 20 Hz, and between 90 and 120 Hz
 - aliased PSD model with the `sinc²` exposure term and harmonic sum from `j=-40` to `40`
 
+## Experiment GUI
+
+The repository also contains `optical_trap_gui`, a local web app and library for organising experiments: it imports a raw session by reference, calibrates each bead, inspects and processes traces, runs the force-spectroscopy analysis on a selection you choose, and saves and exports the results with the provenance of every number. Its default calibration fit adds a detector noise floor to the aliased Lorentzian described above. Install it with `pip install -e '.[web]'` and start it with `otc-gui`. The user guide is [`docs/gui/README.md`](docs/gui/README.md).
+
 ## Module index
 
 | Module / folder | Purpose | Main entry point | Docs |
@@ -38,7 +42,8 @@ The Python port mirrors the original MATLAB physics and defaults, including:
 | `optical_trap_puppet.py` | Puppet-mode reader that returns phase-segmented tidy frames. | `read_puppet(...)` | [Post-tidy rupture and Δ-extension analysis](#post-tidy-rupture-and-Δ-extension-analysis-optical_trap_analysispy) |
 | `optical_trap_analysis.py` | Post-tidy rupture / Δ-extension analysis functions. | `detect_dynamic_rupture_events(...)` and related helpers | [Post-tidy rupture and Δ-extension analysis](#post-tidy-rupture-and-Δ-extension-analysis-optical_trap_analysispy) |
 | `optical_trap_dna.py` | DNA force-extension models and distance-estimate helpers. | Module functions (no CLI) | [`docs/dna_fe_toolkit/`](docs/dna_fe_toolkit/README.md) and [`MODEL_GUIDE.md`](docs/dna_fe_toolkit/MODEL_GUIDE.md) |
-| `web_app.py` + `templates/index.html` | FastAPI/Jinja web view for calibration in browser preview. | `docker compose -f docker-compose.base44.yml up -d --build` | `AGENTS.md` |
+| `optical_trap_gui/` | Experiment database, import, calibration, processing, analysis and export, with a local web app. | `otc-gui` or `python -m optical_trap_gui.cli ...` | [GUI user guide](docs/gui/README.md) |
+| `web_app.py` + `templates/index.html` (deprecated) | Older FastAPI/Jinja web view for calibrating one file in a browser preview. Deprecated: use `otc-gui`. Kept for now. | `docker compose -f docker-compose.base44.yml up -d --build` | [Deprecation note](docs/gui/README.md#web_apppy-is-deprecated) and `AGENTS.md` |
 | `build_executable.py` | PyInstaller helper for local standalone builds. | `python build_executable.py` | [Local standalone executable build](#local-standalone-executable-build) |
 | `Matlab_Files/` | Original MATLAB scripts and sample traces from the calibration/wrangling workflow. | MATLAB scripts (`*.m`) | [MATLAB sources and example files](#matlab-sources-and-example-files) |
 | `DualTrapDataAnalysis_Eric/` | Original MATLAB dual-trap analysis codebase (legacy reference). | MATLAB scripts (`*.m`) | [MATLAB sources and example files](#matlab-sources-and-example-files) |
@@ -182,9 +187,11 @@ for the run.
 
 ### CI note
 
-Current GitHub Actions workflows build executables but do not yet run the test
-suite. A dedicated pytest workflow is planned; once it lands, use it as the
-default gate for pull requests.
+The tests workflow (`.github/workflows/tests.yml`) installs the package with
+`pip install -e ".[test,web]"` and runs `python -m pytest -q` on every pull
+request and on every push to `main`, so use it as the default gate for pull
+requests. The build-executables workflow is separate and only builds the
+standalone programs.
 
 ## Run the GUI app
 
