@@ -113,6 +113,24 @@ def test_lifetime_table_and_summary(mixed):
     assert proc.build_constant_lifetimes(pd.DataFrame()).columns.tolist() == proc.CONSTANT_LIFETIME_COLUMNS
 
 
+def test_lifetime_table_and_summary_with_numpy_bool_censored(mixed):
+    """The same table and summary when ``censored`` holds numpy.bool_ values in an object column (as rows built one by
+    one can): survived holds stay out of lifetimes_s and constant_lifetimes for that type too."""
+    ref = mixed.cycles_frame().copy()
+    ref["censored"] = ref["censored"].astype("boolean")
+    ref_tab, ref_summary = proc.build_rupture_tables(ref, SESSION)
+    cycles = mixed.cycles_frame().copy()
+    cycles["censored"] = pd.Series([np.bool_(v) if not pd.isna(v) else None for v in cycles["censored"]], dtype=object,
+                                   index=cycles.index)
+    assert any(isinstance(v, np.bool_) for v in cycles["censored"])
+    tab, summary = proc.build_rupture_tables(cycles, SESSION)
+    lt = proc.build_constant_lifetimes(tab)
+    assert list(lt["cycle"]) == [0, 4, 5]
+    assert lt["lifetime_s"].tolist() == proc.build_constant_lifetimes(ref_tab)["lifetime_s"].tolist()
+    assert summary.iloc[0].lifetimes_s == ref_summary.iloc[0].lifetimes_s and "+" not in summary.iloc[0].lifetimes_s
+    assert summary.iloc[0].n_censored == 1
+
+
 def test_different_sample_rate_uses_the_measured_sample_interval(raw):
     """At 2.5 kHz the hold-mean window ends 2 measured samples (0.8 ms) before the event, not 2 x 0.71 ms."""
     res = process(raw, "tether1_ppt_constant_2k5")

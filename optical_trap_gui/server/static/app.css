@@ -41,3 +41,19 @@ img.fig { max-width: 100%; border: 1px solid #ddd; background: #fff; }
 .settings-grid input.changed { background: #fff3cd; }
 table.items td.num { text-align: right; font-variant-numeric: tabular-nums; }
 tr.check td { color: #8a6d00; } tr.undone td { color: #999; text-decoration: line-through; }
+
+label.inline { flex-direction: row; align-items: center; gap: 4px; }
+.figure { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 8px 10px; margin: 12px 0; }
+.figure h3 { margin: 2px 0 6px; font-size: 15px; }
+.figure .plot { height: 460px; }
+.figure .plot.multi { height: 620px; }
+.figure .caption { font-size: 12.5px; color: #333; margin: 6px 2px 2px; }
+.axisrow { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 12px; margin: 4px 0; }
+.axisrow input { width: 70px; font-size: 12px; padding: 2px 4px; }
+.axisrow input.lbl { width: 150px; }
+.summary { font-size: 13.5px; background: #f3f7fd; border: 1px solid #d6e2f3; padding: 8px 10px; border-radius: 4px; }
+.warn { color: #8a4b00; font-size: 12.5px; }
+.tablewrap { overflow-x: auto; max-width: 100%; }
+#view-analysis table.items td { white-space: nowrap; }
+#an-groups input { width: 7em; }
+#an-groups input[data-k="label"], #an-groups input[data-k="rates"] { width: 5.5em; }
