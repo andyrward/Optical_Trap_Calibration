@@ -1,4 +1,6 @@
 """The PSD fit with a white detector-noise floor (issue #64): model, sigma recovery, flags, defaults and versioning."""
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -113,13 +115,15 @@ def test_sigma_flags():
     assert cal.evaluate_flags({**base, "fit_model": LEGACY_FIT, "sigma_noise_nm": 0.0}, s) == []
 
 
-def test_zero_psd_values_get_positive_initial_weights():
+def test_zero_psd_values_are_refused_not_weighted():
     f = np.linspace(1.0, 700.0, 64)
     y = cal.aliased_psd_model(f, 2e-5, 30.0, 1400.0, 4.0)
     y[10] = 0.0
-    result = cal.fit_aliased_psd_noise_floor(f, y, 1400.0, f > 20, blocks=64, sigma_upper_nm=20.0)
-    assert np.isfinite(result["gamma"])
-    assert np.isfinite(result["fc"])
+    with pytest.raises(CalibrationError, match="zero or non-finite"):
+        cal.fit_aliased_psd_noise_floor(f, y, 1400.0, f > 20, blocks=64, sigma_upper_nm=20.0)
+    y[10] = np.nan
+    with pytest.raises(CalibrationError, match="zero or non-finite"):
+        cal.fit_aliased_psd_noise_floor(f, y, 1400.0, f > 20, blocks=64, sigma_upper_nm=20.0)
 
 
 def test_default_is_noise_and_unknown_model_is_refused():
@@ -332,3 +336,44 @@ def test_compare_tool_writes_table_figures_and_report(versions, tmp_path):
         assert f"Figure {n} " in rep.split("## Table 1")[0]
         assert rep.index(f"](fig{n}_") < rep.index(f"\nFigure {n}. ")
     assert all(p.read_bytes() == b for p, b in snap.items())
+
+
+
+def _write_constant_cal(folder, n=8192, value=10.0):
+    """A calibration file long enough for 64 PSD blocks, but with a constant position (all frames equal)."""
+    from .synthetic_import import CAL, DT
+
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    t = np.arange(n) * DT
+    x = np.full(n, value)
+    c1, c3 = 4000 + x + 0.5, 6000 + x - 0.5
+    cols = np.column_stack([t, c1, 8000 + 0 * t, c3, 9000 + 0 * t, np.full(n, 7.0), np.zeros(n)])
+    np.savetxt(folder / "cal100mw.dat", cols, fmt="%.5f", delimiter="\t", newline="\r\n")
+    (folder / "cal100mw_Voltage.dat").write_text(",".join("101.300000,5.000000" for _ in range(n)))
+    (folder / "cal100mw_params.dat").write_text(CAL.replace("\n", "\r\n"))
+    return folder
+
+
+def test_constant_trace_is_refused_by_calibrate_bead(tmp_path):
+    raw = _write_constant_cal(tmp_path / "Bead_1")
+    with pytest.raises(CalibrationError, match="zero or non-finite"):
+        calibrate_bead("s", "Bead_1", raw, "cal100mw.dat")
+
+
+def test_constant_calibration_trace_cannot_be_committed(db, tmp_path):
+    """A constant (all-equal) calibration trace fails the noise-floor fit and cannot be committed to the store."""
+    from optical_trap_gui.core import StagingError, StagingImport
+
+    raw = tmp_path / "raw"
+    _write_constant_cal(raw / "Bead_1")
+    imp = StagingImport.scan(db, raw, "s-const", import_id="const1")
+    k = "Bead_1/cal100mw"
+    imp.preview(k)
+    p = imp.process(k)["payload"]
+    assert p["kind"] == "none" and "PSD fit failed" in p["detail"]
+    assert "zero or non-finite" in p["detail"]
+    imp.approve(k)
+    with pytest.raises(StagingError, match="no calibration to commit"):
+        imp.commit()
+    assert db.list_sessions() == []
