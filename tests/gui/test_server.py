@@ -23,8 +23,8 @@ DYN2, DYN3, MYST = "Bead_2/tether1_ppt_1000", "Bead_3/tether1_ppt_1000", "Bead_2
 @pytest.fixture
 def raw(tmp_path):
     root = tmp_path / "raw_s1"
-    write_cal(root / "Bead_2", k=0.01013, fc=60.0, n=8192, seed=10)  # fits inside the default thresholds
-    write_cal(root / "Bead_3", k=0.01013, fc=60.0, n=8192, seed=10, sentinels=2)  # flagged: two sentinel frames
+    write_cal(root / "Bead_2", k=0.01013, fc=60.0, n=8192, seed=10, white_noise_nm=4.0)  # fits inside the default thresholds
+    write_cal(root / "Bead_3", k=0.01013, fc=60.0, n=8192, seed=10, sentinels=2, white_noise_nm=4.0)  # flagged: two sentinel frames
     sp.puppet_dynamic(root / "Bead_2")
     sp.puppet_dynamic(root / "Bead_3", seed=9)
     write_run(root / "Bead_2", "tether1_mystery", None, voltage=False, seed=7)  # no params: uncertain type

@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .core import Database, StagingError, StagingImport, list_imports
 from .core import rawfiles as rf
-from .core.calibration import CalibrationSettings
+from .core.calibration import FIT_MODELS, CalibrationSettings
 from .core import processing as proc
 from .core import analysis as ana
 
@@ -55,6 +55,10 @@ def _cal_setting(text: str) -> tuple[str, object]:
     fields = {f.name: f.type for f in dataclasses.fields(CalibrationSettings)}
     if key not in fields or not _:
         raise argparse.ArgumentTypeError(f"use key=value with key one of {sorted(fields)}")
+    if fields[key] in (str, "str"):
+        if key == "fit_model" and val not in FIT_MODELS:
+            raise argparse.ArgumentTypeError(f"fit_model must be one of {', '.join(FIT_MODELS)}")
+        return key, val
     return key, (int(val) if fields[key] in (int, "int") else float(val))
 
 

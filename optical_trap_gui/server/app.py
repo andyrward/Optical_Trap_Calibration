@@ -27,6 +27,7 @@ from fastapi.templating import Jinja2Templates
 from .. import __version__
 from ..core import CalibrationMissing, Database, StagingError, StagingImport, list_imports
 from ..core import config as cfg
+from ..core.calibration import LEGACY_FIT, CalibrationSettings, settings_from_mapping
 from ..core.manifest import RawFileError
 from ..core.store import SCHEMA_VERSION, ProcessingVersionError
 
@@ -90,6 +91,13 @@ def _err(exc: Exception, status: int) -> JSONResponse:
 def _body(body: dict | None, key: str, default: Any = None) -> Any:
     v = (body or {}).get(key, default)
     return default if v == "" and default is None else v
+
+
+def _cal_settings(v: Any) -> CalibrationSettings | None:
+    """Optional calibration settings for a scan, validated before anything is written (400 on a bad key or value)."""
+    if v is None or v == {}:
+        return None
+    return settings_from_mapping(v)  # CalibrationError is a ValueError: answered with 400 by the ValueError handler
 
 
 def _beads(s) -> list[str]:
@@ -226,7 +234,8 @@ def create_app(db_root: str | Path | None = None, *, config_path: str | Path | N
     def scan(body: dict = Body(...)):
         imp = StagingImport.scan(state.db(), _body(body, "raw_dir"), _body(body, "session"),
                                  import_id=_body(body, "import_id"), notes=body.get("notes", "") or "",
-                                 legacy_root=_body(body, "legacy_root"), legacy_cal_csv=_body(body, "legacy_cal_csv"))
+                                 legacy_root=_body(body, "legacy_root"), legacy_cal_csv=_body(body, "legacy_cal_csv"),
+                                 cal_settings=_cal_settings(body.get("cal_settings")))
         return {"import_id": imp.import_id, "session": imp.session_label, "counts": imp.counts(), "items": _clean(imp.items())}
 
     @app.get("/api/imports/{import_id}")
@@ -309,7 +318,8 @@ def create_app(db_root: str | Path | None = None, *, config_path: str | Path | N
                 row.update(active=None, missing=str(exc))
             else:
                 row.update(active=rec.get("cal_version"), missing=None,
-                           **{k: rec.get(k) for k in ("fc_clean_hz", "k_pn_nm_clean", "k_per_mw_clean", "cal_flag", "source")})
+                           **{k: rec.get(k) for k in ("fc_clean_hz", "k_pn_nm_clean", "k_per_mw_clean", "cal_flag", "source")},
+                           fit_model=rec.get("fit_model") or LEGACY_FIT, sigma_noise_nm=rec.get("sigma_noise_nm"))
             out.append(row)
         return _clean(out)
 
@@ -319,9 +329,13 @@ def create_app(db_root: str | Path | None = None, *, config_path: str | Path | N
         rec = s.active_calibration(bead)  # CalibrationMissing -> 409; never another bead's record
         cal = s.read_calibration()
         hist = cal[cal["bead"] == bead]
-        keep = [c for c in ("cal_version", "committed", "source", "fc_clean_hz", "k_pn_nm_clean", "k_per_mw_clean",
-                            "power_mw", "equipartition_over_psd", "rms_log10_clean", "n_sentinel_frames", "cal_flag",
-                            "file") if c in hist.columns]
+        hist = hist.copy()
+        hist["fit_model"] = hist["fit_model"].fillna(LEGACY_FIT) if "fit_model" in hist.columns else LEGACY_FIT
+        if "sigma_noise_nm" not in hist.columns:
+            hist["sigma_noise_nm"] = float("nan")
+        keep = [c for c in ("cal_version", "committed", "source", "fit_model", "fc_clean_hz", "k_pn_nm_clean", "k_per_mw_clean",
+                            "sigma_noise_nm", "power_mw", "equipartition_over_psd", "rms_log10_clean", "n_sentinel_frames",
+                            "cal_flag", "file") if c in hist.columns]
         fig = s.calibration_figure(bead)
         return {"session": session, "bead": bead, "active": _clean(rec), "history": _frame(hist[keep]),
                 "has_figure": bool(fig and fig.is_file()), "has_psd": s.calibration_psd(bead) is not None}

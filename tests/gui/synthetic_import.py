@@ -76,8 +76,10 @@ def write_cal(folder: Path, stem: str = "cal100mw", *, fc: float = 35.0, k: floa
 
 def make_raw(root: Path) -> Path:
     b1, b2 = root / "Bead_1", root / "Bead_2"
-    write_cal(b1, n=8192, seed=5)   # seeds chosen so these short traces fit inside the default thresholds
-    write_cal(b2, n=8192, seed=10)
+    # Seeds chosen so these short traces fit inside the default thresholds. The 4 nm white noise is about what the
+    # real tracker shows (issue #64); without it the default noise-floor fit flags sigma as poorly constrained.
+    write_cal(b1, n=8192, seed=5, white_noise_nm=4.0)
+    write_cal(b2, n=8192, seed=10, white_noise_nm=4.0)
     write_run(b2, "tether1_ppt_100", SCHEDULE_DYNAMIC.format(rate=100), seed=3)
     write_run(b2, "tether1_ppt_1000", SCHEDULE_DYNAMIC.format(rate=1000), seed=4)
     write_run(b2, "tether1_target", STEPS, seed=5)

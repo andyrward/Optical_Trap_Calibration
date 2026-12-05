@@ -169,7 +169,8 @@ $("act-label-keys").onclick = () => act("label-keys", { bead: $("lab-bead").valu
 $("scan").onclick = async () => {
   say("import-status", "Scanning…", "info");
   try { const r = await api("POST", "/api/imports", { raw_dir: $("scan-raw").value.trim(), session: $("scan-session").value.trim(), notes: $("scan-notes").value,
-      legacy_root: $("scan-legacy").value.trim(), legacy_cal_csv: $("scan-legacy-cal").value.trim() });
+      legacy_root: $("scan-legacy").value.trim(), legacy_cal_csv: $("scan-legacy-cal").value.trim(),
+      cal_settings: { fit_model: $("scan-fit-model").value } });
     await showImport(new URLSearchParams({ import: r.import_id })); }
   catch (e) { say("import-status", e.message, "err"); }
 };

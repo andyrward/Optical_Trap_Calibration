@@ -61,13 +61,31 @@ def _cal_cases():
 
 @pytest.mark.parametrize("session,raw,expected", _cal_cases())
 def test_real_calibration_reproduces_the_csv(session, raw, expected):
-    from optical_trap_gui.core.calibration import calibrate_bead
+    from optical_trap_gui.core.calibration import LEGACY_FIT, CalibrationSettings, calibrate_bead
 
-    rec = calibrate_bead(session, expected["bead"], raw, expected["file"]).record
+    # The CSV was made with the toolbox fit, selected explicitly since the noise-floor fit became the default (#64).
+    rec = calibrate_bead(session, expected["bead"], raw, expected["file"], CalibrationSettings(fit_model=LEGACY_FIT)).record
     assert rec["power_mw"] == 101.3 == expected["power_mw"]
     for key, tol in CAL_TOL.items():
         assert abs(rec[key] - expected[key]) <= tol, (key, rec[key], expected[key])
     assert rec["n_sentinel_frames"] == expected["n_sentinel_frames"]
+
+
+@pytest.mark.parametrize("session,raw,expected", _cal_cases())
+def test_real_noisefloor_fit_of_each_beads_own_file(session, raw, expected):
+    """The default noise-floor fit (issue #64) on each bead's own calibration file: sigma is a few nm and well
+    constrained, the weights converge, the residuals are smaller than the previous fit's, and k moves by a few percent.
+    The only flag is the one the previous fit already had (11/19 Bead_2's interpolated sentinel frames)."""
+    from optical_trap_gui.core.calibration import LEGACY_FIT, NOISE_FIT, CalibrationSettings, calibrate_bead
+
+    rec = calibrate_bead(session, expected["bead"], raw, expected["file"]).record
+    old = calibrate_bead(session, expected["bead"], raw, expected["file"], CalibrationSettings(fit_model=LEGACY_FIT)).record
+    assert rec["fit_model"] == NOISE_FIT and rec["file_sha256"] == old["file_sha256"]
+    assert 3.0 < rec["sigma_noise_nm"] < 6.0 and rec["sigma_noise_se_nm"] / rec["sigma_noise_nm"] < 0.25
+    assert rec["weights_converged"] and rec["rms_log10_clean"] < old["rms_log10_clean"]
+    assert abs(rec["k_pn_nm_clean"] / old["k_pn_nm_clean"] - 1) < 0.05
+    assert rec["k_equipartition_pn_nm"] > rec["k_equipartition_uncorrected_pn_nm"]
+    assert rec["cal_flag"] == old["cal_flag"]
     # default thresholds flag only 11/19 Bead 2 (two sentinel frames)
     assert bool(rec["cal_flag"]) == (session == "2026-11-19" and expected["bead"] == "Bead_2"), rec["cal_flag"]
 
@@ -493,8 +511,11 @@ def _app_client(tmp_path):
     return c
 
 
-def _app_scan(c, raw, session):
-    r = c.post("/api/imports", json={"raw_dir": str(raw), "session": session, "import_id": f"w-{session}"})
+def _app_scan(c, raw, session, cal_settings=None):
+    body = {"raw_dir": str(raw), "session": session, "import_id": f"w-{session}"}
+    if cal_settings:
+        body["cal_settings"] = cal_settings
+    r = c.post("/api/imports", json=body)
     assert r.status_code == 200, r.text
     iid = f"w-{session}"
     return iid, {i["id"]: i for i in c.get(f"/api/imports/{iid}").json()["items"]}
@@ -508,7 +529,8 @@ def _app(c, iid, action, item, **kw):
                                                     ("2026-12-02", "2026_12_02_9Zipper_unzipping", set())])
 def test_real_pr7_app_import_flags_and_view_before_approve(tmp_path, session, folder, flagged):
     c = _app_client(tmp_path)
-    iid, items = _app_scan(c, Path(ROOT) / folder / "raw", session)
+    # The flagged set is the previous fit's (selected explicitly since the noise-floor fit became the default, #64).
+    iid, items = _app_scan(c, Path(ROOT) / folder / "raw", session, {"fit_model": "aliased_lorentzian"})
     assert list((tmp_path / "otc_db" / "sessions").iterdir()) == []  # scanning writes only staging
     cals = sorted(i for i, it in items.items() if it["kind"] == "calibration")
     assert cals
@@ -532,7 +554,8 @@ def test_real_pr7_app_import_flags_and_view_before_approve(tmp_path, session, fo
 
 def test_real_pr7_app_commit_1202_bead_2_calibration_and_read_it_back(tmp_path):
     c = _app_client(tmp_path)
-    iid, items = _app_scan(c, Path(ROOT) / "2026_12_02_9Zipper_unzipping" / "raw", "2026-12-02")
+    # Compared with the CSV, so the previous fit is selected explicitly (the default is the noise-floor fit, #64).
+    iid, items = _app_scan(c, Path(ROOT) / "2026_12_02_9Zipper_unzipping" / "raw", "2026-12-02", {"fit_model": "aliased_lorentzian"})
     item = "Bead_2/cal100mw"
     assert item in items
     _app(c, iid, "preview", item)
