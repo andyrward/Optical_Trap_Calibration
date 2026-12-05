@@ -161,6 +161,8 @@ function axisApply(fig, layout, axes) {
       const lo = o[ax + "min"], hi = o[ax + "max"], lab = o[ax + "label"];
       if (lab) a.title = { text: lab };
       if (lo !== undefined && lo !== "" && hi !== undefined && hi !== "") {
+        if (!(isFinite(+lo) && isFinite(+hi))) continue;
+        if (isLogAxis(fig, ax) && !(+lo > 0 && +hi > 0 && +lo < +hi)) continue;  // a log axis needs positive limits; keep auto
         if (isLogAxis(fig, ax)) {
           Object.assign(a, logAxis({ title: a.title }, [+lo, +hi]));
           a.range = [Math.log10(+lo), Math.log10(+hi)];

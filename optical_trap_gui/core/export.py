@@ -97,7 +97,8 @@ def _apply_axes(ax, opts: dict, fig: str, axes_x=True, axes_y=True) -> None:
         lo, hi, lab = _float(a.get(which + "min")), _float(a.get(which + "max")), a.get(which + "label")
         if lab:
             (ax.set_xlabel if which == "x" else ax.set_ylabel)(lab)
-        if lo is not None and hi is not None and lo < hi:
+        log = (ax.get_xscale() if which == "x" else ax.get_yscale()) == "log"
+        if lo is not None and hi is not None and lo < hi and (not log or lo > 0):  # a log axis needs positive limits
             (ax.set_xlim if which == "x" else ax.set_ylim)(lo, hi)
 
 
@@ -431,11 +432,12 @@ def export_result(result_path: str | os.PathLike, dest: str | os.PathLike | None
         tables_json = {}
         for t, df in tabs.items():
             shutil.copyfile(rp / f"{t}.parquet", tmp / "tables" / f"{t}.parquet")
-            df.to_csv(tmp / "tables" / f"{t}.csv", index=False)
+            df.to_csv(tmp / "tables" / f"{t}.csv", index=False, encoding="utf-8", lineterminator="\n")
             tables_json[t] = AF._records(df)
-        (tmp / "tables" / "fit.json").write_text(json.dumps(A._jsonable(rec.get("fit")), indent=1, allow_nan=False))
+        (tmp / "tables" / "fit.json").write_text(json.dumps(A._jsonable(rec.get("fit")), indent=1, allow_nan=False) + "\n",
+                                                 encoding="utf-8")
         import csv
-        with open(tmp / "tables" / "figure4_left_off.csv", "w", newline="") as fh:
+        with open(tmp / "tables" / "figure4_left_off.csv", "w", newline="", encoding="utf-8") as fh:
             cols = ["session", "processing_version", "bead", "tether", "run", "cycle", "lifetime_s", "rupture_force_pn", "reason"]
             w = csv.DictWriter(fh, fieldnames=cols)
             w.writeheader()

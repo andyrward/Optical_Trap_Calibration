@@ -39,13 +39,20 @@
     ax.range = [lo, hi]; ax.autorange = false;
     return ax;
   }
+  const axisNotes = {};
   function applyAxes(fig, layout, axes) {
     const o = axesOpt[fig] || {};
+    axisNotes[fig] = [];
     for (const ax of Object.keys(axes)) for (const k of axes[ax]) {
       const a = layout[k] = layout[k] || {};
       const lo = o[ax + "min"], hi = o[ax + "max"], lab = o[ax + "label"];
       if (lab) a.title = { text: lab };
-      if (lo !== undefined && lo !== "" && hi !== undefined && hi !== "" && isFinite(+lo) && isFinite(+hi)) {
+      const given = lo !== undefined && lo !== "" && hi !== undefined && hi !== "";
+      if (given && !(isFinite(+lo) && isFinite(+hi))) { axisNotes[fig].push(`${ax} limits must be numbers; using auto`); continue; }
+      if (given && isLog(fig, ax) && !(+lo > 0 && +hi > 0 && +lo < +hi)) {
+        axisNotes[fig].push(`${ax} is logarithmic, so its min and max must be positive with min < max; using auto`); continue;
+      }
+      if (given) {
         if (isLog(fig, ax)) { Object.assign(a, logAxis({ title: a.title }, [+lo, +hi])); a.range = [Math.log10(+lo), Math.log10(+hi)]; }
         else a.range = [+lo, +hi];
         a.autorange = false;
@@ -129,7 +136,7 @@
     for (const f of Object.keys(DRAW)) {
       const el = $("plot-" + f);
       for (const old of $("box-" + f).querySelectorAll(".fig-error")) old.remove();
-      try { const n = await DRAW[f](D.series[f], el); el.dataset.npoints = String(n); el.dataset.error = ""; $("st-" + f).textContent = `${n} points drawn.`; }
+      try { const n = await DRAW[f](D.series[f], el); el.dataset.npoints = String(n); el.dataset.error = ""; $("st-" + f).textContent = `${n} points drawn.` + (axisNotes[f] && axisNotes[f].length ? " " + axisNotes[f].join("; ") + "." : ""); }
       catch (e) { el.dataset.error = String((e && e.message) || e); el.dataset.npoints = "0"; el.insertAdjacentHTML("afterend", `<p class="err fig-error">Figure failed to draw: ${esc(e && e.message)}</p>`); }
       done++;
     }

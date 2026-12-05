@@ -214,3 +214,21 @@ def test_cli_export(wdb, saved, tmp_path, capsys):  # noqa: F811
     assert cli.main(base + ["export", "--result", saved.name, "--out", str(tmp_path / "cli")]) == 2  # not empty
     with pytest.raises(SystemExit):
         cli.main(base + ["export", "--result", saved.name])
+
+
+def test_log_axes_ignore_non_positive_limits_and_text_files_are_utf8(wdb, tmp_path):  # noqa: F811
+    fo = {"axes": {"fig3": {"xmin": "0", "xmax": "1000"}, "fig4": {"ymin": "-1", "ymax": "10"}}}
+    res = A.analyse(wdb, _sel(wdb, name="Bead_2 µ-test"))
+    p = A.save_result(wdb, res, name="logaxes", figure_options=fo)
+    rec, tabs = A.load_result(p)
+    s = AF.figure_series(rec, tabs)
+    fig3, _ = EX.draw_figure("fig3", s, rec)
+    fig4, _ = EX.draw_figure("fig4", s, rec)
+    assert fig3.axes[0].get_xlim()[0] > 0 and fig4.axes[0].get_ylim()[0] > 0  # the bad limits are ignored, auto range kept
+    d = Path(EX.export_result(p, tmp_path / "exp")["dest"])
+    for f in ("tables/fit.json", "tables/figure4_left_off.csv", "tables/dfs_groups.csv", "README.md", "viewer.html"):
+        (d / f).read_bytes().decode("utf-8")
+    assert (d / "tables" / "fit.json").read_bytes().endswith(b"\n")
+    assert b"\r\n" not in (d / "tables" / "dfs_groups.csv").read_bytes()
+    js = EX.VIEWER_JS.read_text()
+    assert "must be positive with min < max" in js
